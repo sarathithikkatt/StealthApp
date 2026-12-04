@@ -1,16 +1,25 @@
 """Application bootstrap."""
 
-import sys
+import asyncio
 import os
+import shutil
+import signal
+import sys
 import threading
 import faulthandler
-import signal
 
 # Allow running from repo root without install
 _src = os.path.join(os.path.dirname(__file__), "..", "..")
 if _src not in sys.path:
     sys.path.insert(0, _src)
 
+# Intercept frozen worker subprocess BEFORE loading PyQt6 / QApplication
+if "--transcription-worker" in sys.argv:
+    from stealthapp.ai._transcription_process import main as _worker_main
+    _worker_main()
+    sys.exit(0)
+
+from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 from stealthapp.core.config import Config
 from stealthapp.core.overlay_window import OverlayWindow
@@ -19,11 +28,80 @@ from stealthapp.core.logger import get_logger
 logger = get_logger(__name__)
 
 
+async def _check_ai_reachable(config: Config) -> str | None:
+    """Asynchronously probe the configured AI backend and return a warning or None."""
+    try:
+        import httpx
+    except ImportError:
+        return "httpx is not installed"
+
+    engine = str(config.get("ai_engine", "ollama") or "ollama").lower()
+    if engine == "ollama":
+        if not config.get("ollama_enabled", True):
+            return None
+        base_url = str(config.get("ollama_base_url", "http://localhost:11434")).rstrip("/")
+        url = f"{base_url}/api/tags"
+        headers = {}
+        label = f"Ollama ({base_url})"
+    else:
+        base_url = str(config.get("openai_base_url", "http://localhost:1234")).rstrip("/")
+        url = f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models"
+        api_key = str(config.get("openai_api_key", "") or "").strip()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        label = f"AI endpoint ({base_url})"
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return f"{label} returned HTTP {resp.status_code}"
+    except Exception:
+        return f"{label} is unreachable"
+    return None
+
+
+def check_preflight_issues(config: Config) -> list[str]:
+    """Run startup dependency checks (Tesseract + async AI /api/tags probe)."""
+    issues: list[str] = []
+    if shutil.which("tesseract") is None:
+        issues.append("Tesseract OCR not found in PATH")
+    ai_issue = asyncio.run(_check_ai_reachable(config))
+    if ai_issue:
+        issues.append(ai_issue)
+    return issues
+
+
+class _PreflightRunner(QObject):
+    warning_ready = pyqtSignal(str)
+
+    def start(self, config: Config) -> None:
+        def _worker():
+            try:
+                issues = check_preflight_issues(config)
+                if issues:
+                    msg = "Preflight warning: " + " · ".join(issues)
+                    logger.warning(msg)
+                    self.warning_ready.emit(msg)
+            except Exception as exc:
+                logger.warning(f"Preflight check failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="preflight-check").start()
+
+
 def run():
     # Work from the directory that holds config.json / stats.json
     # so relative paths in config resolve correctly.
     launch_dir = os.environ.get("STEALTHAPP_DIR", os.getcwd())
     os.chdir(launch_dir)
+
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        cfg_dest = os.path.join(launch_dir, "config.json")
+        cfg_example = os.path.join(sys._MEIPASS, "config.example.json")
+        if not os.path.exists(cfg_dest) and os.path.exists(cfg_example):
+            try:
+                shutil.copyfile(cfg_example, cfg_dest)
+            except Exception:
+                pass
 
     logger.info("starting up")
     logger.info(f"launch_dir={launch_dir}")
@@ -63,6 +141,9 @@ def run():
     try:
         window = OverlayWindow(config)
         logger.info("window created")
+        preflight = _PreflightRunner(window)
+        preflight.warning_ready.connect(window.show_banner)
+        preflight.start(config)
         window.show()
         logger.info("window shown")
     except Exception as exc:

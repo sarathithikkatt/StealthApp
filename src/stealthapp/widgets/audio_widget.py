@@ -29,7 +29,7 @@ class _VUMeter(QWidget):
         self.update()
 
     def paintEvent(self, event):
-        from PyQt6.QtGui import QPainter, QBrush
+        from PyQt6.QtGui import QPainter
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = self.width(); h = self.height()
@@ -47,6 +47,36 @@ class _VUMeter(QWidget):
             else:
                 color = QColor(255, 255, 255, 20)
             p.fillRect(int(i * bar_w) + 1, 0, int(bar_w) - 1, h, color)
+
+
+_COMBO_STYLE = """
+    QComboBox {
+        background: rgba(255,255,255,0.08);
+        color: rgba(255,255,255,0.8);
+        border: 1px solid rgba(255,255,255,0.15);
+        border-radius: 3px;
+        padding: 2px 6px;
+        font-size: 9px;
+        font-family: 'Consolas', monospace;
+    }
+    QComboBox::drop-down {
+        border: none;
+        width: 16px;
+    }
+    QComboBox::down-arrow {
+        image: none;
+        border-left: 4px solid transparent;
+        border-right: 4px solid transparent;
+        border-top: 4px solid rgba(255,255,255,0.5);
+        margin-right: 4px;
+    }
+    QComboBox QAbstractItemView {
+        background: rgba(30,30,30,0.95);
+        color: rgba(255,255,255,0.9);
+        border: 1px solid rgba(255,255,255,0.2);
+        selection-background-color: rgba(80,200,120,0.3);
+    }
+"""
 
 
 class AudioWidget(QWidget):
@@ -103,7 +133,30 @@ class AudioWidget(QWidget):
         hdr = QHBoxLayout()
         title = QLabel("AUDIO")
         title.setStyleSheet("color:rgba(255,255,255,0.35);font-size:9px;font-family:'Consolas',monospace;letter-spacing:2px;background:transparent;")
-        hdr.addWidget(title); hdr.addStretch()
+        hdr.addWidget(title)
+
+        self._source_dropdown = QComboBox()
+        self._source_dropdown.setStyleSheet(_COMBO_STYLE)
+        self._source_dropdown.addItem("Mic", "mic")
+        self._source_dropdown.addItem("System", "system")
+        self._source_dropdown.addItem("Both", "both")
+        cur_mode = self._recorder.get_source_mode()
+        idx = self._source_dropdown.findData(cur_mode)
+        if idx >= 0:
+            self._source_dropdown.setCurrentIndex(idx)
+        self._source_dropdown.currentIndexChanged.connect(self._on_source_mode_changed)
+        hdr.addWidget(self._source_dropdown)
+
+        self._vad_btn = QPushButton("VAD")
+        self._vad_btn.setFixedSize(34, 18)
+        self._vad_btn.setCheckable(True)
+        self._vad_btn.setChecked(self._recorder.is_continuous_mode())
+        self._vad_btn.setToolTip("Toggle automatic VAD speech chunking")
+        self._vad_btn.setStyleSheet(self._vad_btn_style(self._vad_btn.isChecked()))
+        self._vad_btn.toggled.connect(self._on_vad_toggled)
+        hdr.addWidget(self._vad_btn)
+
+        hdr.addStretch()
 
         self._status_dot = QLabel("●")
         self._status_dot.setStyleSheet("color:rgba(255,255,255,0.2);font-size:10px;background:transparent;")
@@ -123,44 +176,21 @@ class AudioWidget(QWidget):
         self._info.setStyleSheet("color:rgba(255,255,255,0.25);font-size:10px;font-family:'Consolas',monospace;background:transparent;")
         lo.addWidget(self._info)
 
-        # Device selection row
-        device_row = QHBoxLayout()
-        device_label = QLabel("Device:")
+        # Microphone selection row
+        self._mic_row_widget = QWidget()
+        self._mic_row_widget.setStyleSheet("background:transparent;")
+        device_row = QHBoxLayout(self._mic_row_widget)
+        device_row.setContentsMargins(0, 0, 0, 0)
+        device_label = QLabel("Mic:")
+        device_label.setFixedWidth(42)
         device_label.setStyleSheet("color:rgba(255,255,255,0.25);font-size:9px;font-family:'Consolas',monospace;background:transparent;")
         device_row.addWidget(device_label)
-        
+
         self._device_dropdown = QComboBox()
-        self._device_dropdown.setStyleSheet("""
-            QComboBox {
-                background: rgba(255,255,255,0.08);
-                color: rgba(255,255,255,0.8);
-                border: 1px solid rgba(255,255,255,0.15);
-                border-radius: 3px;
-                padding: 2px 6px;
-                font-size: 9px;
-                font-family: 'Consolas', monospace;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 20px;
-            }
-            QComboBox::down-arrow {
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 4px solid rgba(255,255,255,0.5);
-                margin-right: 4px;
-            }
-            QComboBox QAbstractItemView {
-                background: rgba(30,30,30,0.95);
-                color: rgba(255,255,255,0.9);
-                border: 1px solid rgba(255,255,255,0.2);
-                selection-background-color: rgba(80,200,120,0.3);
-            }
-        """)
+        self._device_dropdown.setStyleSheet(_COMBO_STYLE)
         self._device_dropdown.currentIndexChanged.connect(self._on_device_changed)
-        device_row.addWidget(self._device_dropdown)
-        
+        device_row.addWidget(self._device_dropdown, 1)
+
         self._refresh_btn = QPushButton("⟳")
         self._refresh_btn.setFixedSize(20, 18)
         self._refresh_btn.setStyleSheet("""
@@ -178,11 +208,27 @@ class AudioWidget(QWidget):
         """)
         self._refresh_btn.clicked.connect(self._refresh_devices)
         device_row.addWidget(self._refresh_btn)
-        device_row.addStretch()
-        lo.addLayout(device_row)
-        
-        # Initialize device list
+        lo.addWidget(self._mic_row_widget)
+
+        # WASAPI loopback selection row
+        self._loopback_row_widget = QWidget()
+        self._loopback_row_widget.setStyleSheet("background:transparent;")
+        lb_row = QHBoxLayout(self._loopback_row_widget)
+        lb_row.setContentsMargins(0, 0, 0, 0)
+        lb_label = QLabel("Sys:")
+        lb_label.setFixedWidth(42)
+        lb_label.setStyleSheet("color:rgba(255,255,255,0.25);font-size:9px;font-family:'Consolas',monospace;background:transparent;")
+        lb_row.addWidget(lb_label)
+
+        self._loopback_dropdown = QComboBox()
+        self._loopback_dropdown.setStyleSheet(_COMBO_STYLE)
+        self._loopback_dropdown.currentIndexChanged.connect(self._on_loopback_changed)
+        lb_row.addWidget(self._loopback_dropdown, 1)
+        lo.addWidget(self._loopback_row_widget)
+
+        # Initialize device lists & visibility
         self._refresh_devices()
+        self._sync_source_ui()
 
     def _auto_start(self):
         self._start_recording()
@@ -190,11 +236,13 @@ class AudioWidget(QWidget):
     def _start_recording(self):
         self._recording = True
         self._device_dropdown.setEnabled(False)
-        
+        self._loopback_dropdown.setEnabled(False)
+        self._source_dropdown.setEnabled(False)
+
         # Update status with device info
         device_info = self._recorder.get_device_info()
         device_name = device_info.get("name", "Unknown Device")
-        
+
         # If the transcription model is not ready yet, request loading and defer starting
         if not getattr(self._worker, "_ready", False):
             self._pending_start = True
@@ -220,19 +268,34 @@ class AudioWidget(QWidget):
         self._info.setText(f"Recording on {device_name}...")
 
     def _stop_recording(self):
+        self._pending_start = False
         self._recording = False
         self._recorder.stop()
         self._decay.stop()
         self._vu.set_level(0)
+        self._btn.setEnabled(True)
         self._btn.setText("Start Mic")
         self._btn.setStyleSheet(self._btn_style(False))
         self._status_dot.setStyleSheet("color:rgba(255,255,255,0.2);font-size:10px;background:transparent;")
         self._info.setText("Mic inactive")
         self._device_dropdown.setEnabled(True)
+        self._loopback_dropdown.setEnabled(True)
+        self._source_dropdown.setEnabled(True)
 
     def _toggle(self):
-        if self._recording: self._stop_recording()
-        else: self._start_recording()
+        if self._recording:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def toggle_recording(self):
+        """Public slot/method to toggle recording (used by global PTT hotkey)."""
+        self._toggle()
+
+    def stop_recording(self):
+        """Public method to stop recording immediately (used by panic hotkey)."""
+        if self._recording or getattr(self, "_pending_start", False):
+            self._stop_recording()
 
     def _on_model_loaded(self, success: bool, msg: str):
         logger.info(f"model_loaded: success={success} msg={msg}")
@@ -294,38 +357,104 @@ class AudioWidget(QWidget):
             QPushButton:hover {{ background: rgba(255,255,255,0.18); }}
         """
 
+    @staticmethod
+    def _vad_btn_style(active: bool) -> str:
+        if active:
+            bg, fg = "rgba(80,200,120,0.22)", "rgba(80,200,120,0.95)"
+        else:
+            bg, fg = "rgba(255,255,255,0.08)", "rgba(255,255,255,0.5)"
+        return f"""
+            QPushButton {{
+                background:{bg}; color:{fg};
+                border:none; border-radius:3px; font-size:8px; font-family:'Consolas',monospace;
+            }}
+            QPushButton:hover {{ background: rgba(255,255,255,0.18); }}
+        """
+
+    def _sync_source_ui(self):
+        mode = self._recorder.get_source_mode()
+        self._mic_row_widget.setVisible(mode in ("mic", "both"))
+        self._loopback_row_widget.setVisible(mode in ("system", "both"))
+
+    @pyqtSlot(int)
+    def _on_source_mode_changed(self, index: int):
+        if index < 0:
+            return
+        mode = self._source_dropdown.itemData(index)
+        if mode and self._recorder.set_source_mode(mode):
+            self._sync_source_ui()
+            if not self._recording:
+                self._info.setText(f"Source: {mode}")
+
+    @pyqtSlot(bool)
+    def _on_vad_toggled(self, checked: bool):
+        self._recorder.set_continuous_mode(checked)
+        self._vad_btn.setStyleSheet(self._vad_btn_style(checked))
+
     def _refresh_devices(self):
-        """Refresh the list of available audio devices"""
+        """Refresh available microphone and WASAPI loopback devices."""
         try:
             devices = self._recorder.list_devices()
+            self._device_dropdown.blockSignals(True)
             self._device_dropdown.clear()
-            
+
             current_device_index = self.config.get("audio_device_index", None)
             selected_index = -1
-            
+
             for i, device in enumerate(devices):
                 display_name = device["name"]
                 if device["is_default"]:
                     display_name += " (Default)"
                 if device["default_rate"] != 16000:
                     display_name += f" @{device['default_rate']//1000}kHz"
-                
+
                 self._device_dropdown.addItem(display_name, device["index"])
-                
+
                 if current_device_index == device["index"] or (current_device_index is None and device["is_default"]):
                     selected_index = i
-            
+
             if selected_index >= 0:
                 self._device_dropdown.setCurrentIndex(selected_index)
-                # Set the device in recorder if not already set
                 if current_device_index is None:
                     default_device = devices[selected_index]
                     self._recorder.set_device(default_device["index"])
-            
-            logger.info(f"Refreshed {len(devices)} audio devices")
+            self._device_dropdown.blockSignals(False)
+
+            loopbacks = self._recorder.list_loopback_devices()
+            self._loopback_dropdown.blockSignals(True)
+            self._loopback_dropdown.clear()
+            cur_lb_index = self.config.get("audio_loopback_device_index", None)
+            lb_selected = -1
+            for i, dev in enumerate(loopbacks):
+                label = dev["name"]
+                if dev["is_default"]:
+                    label += " (Default)"
+                self._loopback_dropdown.addItem(label, dev["index"])
+                if cur_lb_index == dev["index"] or (cur_lb_index is None and dev["is_default"]):
+                    lb_selected = i
+            if lb_selected >= 0:
+                self._loopback_dropdown.setCurrentIndex(lb_selected)
+                if cur_lb_index is None:
+                    self._recorder.set_loopback_device(loopbacks[lb_selected]["index"])
+            elif not loopbacks:
+                self._loopback_dropdown.addItem("No WASAPI loopback device", None)
+            self._loopback_dropdown.blockSignals(False)
+
+            logger.info(f"Refreshed {len(devices)} mic and {len(loopbacks)} loopback devices")
         except Exception as e:
             logger.error(f"Failed to refresh devices: {e}")
             self._info.setText(f"⚠ Device refresh failed: {e}")
+
+    @pyqtSlot(int)
+    def _on_loopback_changed(self, index: int):
+        if index < 0:
+            return
+        dev_idx = self._loopback_dropdown.itemData(index)
+        if dev_idx is not None and dev_idx != self.config.get("audio_loopback_device_index"):
+            if self._recorder.set_loopback_device(dev_idx):
+                info = self._recorder.get_loopback_device_info()
+                if not self._recording:
+                    self._info.setText(f"Loopback: {info.get('name', 'Unknown')}")
     
     @pyqtSlot(int)
     def _on_device_changed(self, index: int):
@@ -355,12 +484,14 @@ class AudioWidget(QWidget):
         """Ensures the thread is cleaned up when the widget is closed."""
         # 1. Stop the worker's processing
         self._worker.is_active = False
-        
+        if hasattr(self._worker, "shutdown"):
+            self._worker.shutdown()
+
         # 2. Stop the recorder
         self._recorder.stop()
-        
+
         # 3. Quit the thread and wait for it to finish
         self._thread.quit()
         self._thread.wait()
-        
+
         super().closeEvent(event)

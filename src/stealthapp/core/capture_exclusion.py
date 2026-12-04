@@ -52,10 +52,38 @@ def _apply_windows(hwnd: int) -> bool:
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 
+def get_macos_nswindow(win_id: int):
+    """Retrieve Cocoa NSWindow from a Qt widget winId() via PyObjC."""
+    if platform.system() != "Darwin":
+        return None
+    try:
+        import objc  # type: ignore
+
+        obj = objc.objc_object(c_void_p=int(win_id))
+        if obj is not None and hasattr(obj, "window"):
+            ns_win = obj.window()
+            if ns_win is not None:
+                return ns_win
+        return obj
+    except ImportError:
+        logger.warning("macOS: pyobjc-framework-Cocoa not installed. Run: pip install pyobjc-framework-Cocoa")
+        return None
+    except Exception as e:
+        logger.error(f"macOS get_macos_nswindow failed: {e}")
+        return None
+
+
 def _apply_macos(hwnd: int) -> bool:
     try:
         from AppKit import NSApp  # type: ignore
+
         NSWindowSharingNone = 0   # safe fallback — value is stable in the macOS SDK
+        ns_win = get_macos_nswindow(hwnd)
+        if ns_win is not None:
+            ns_win.setSharingType_(NSWindowSharingNone)
+            logger.info("macOS: NSWindowSharingNone applied via winId NSWindow")
+            return True
+
         applied = 0
         for win in NSApp.windows():
             win.setSharingType_(NSWindowSharingNone)

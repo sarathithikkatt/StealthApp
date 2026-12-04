@@ -4,67 +4,327 @@ Streams responses token-by-token.
 """
 
 from __future__ import annotations
+
+import base64
+import html
+import math
+import re
+
+import httpx
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QLineEdit, QScrollArea, QSizePolicy, QComboBox
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QScrollArea, QSizePolicy, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
-from PyQt6.QtCore import Qt, pyqtSlot, pyqtSignal, QThread, QTimer
+
 from stealthapp.ai.factory import AIEngineFactory
 from stealthapp.core.logger import get_logger
-import httpx
+
+try:
+    import markdown as _md
+    _HAS_MARKDOWN = True
+    _MD_CONVERTER = _md.Markdown(
+        extensions=["fenced_code", "codehilite", "tables", "sane_lists", "nl2br"],
+        extension_configs={
+            "codehilite": {
+                "noclasses": True,
+                "pygments_style": "monokai",
+                "guess_lang": False,
+            }
+        },
+    )
+except ImportError:
+    _HAS_MARKDOWN = False
+    _MD_CONVERTER = None
 
 logger = get_logger(__name__)
 
-_BUBBLE_USER = """
-    QLabel {
+_CODE_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
+
+_BUBBLE_USER_STYLE = """
+    QFrame#bubble {
         background: rgba(120,200,255,0.12);
-        color: rgba(255,255,255,0.9);
-        font-size:11pt;
-        font-family: 'Segoe UI', sans-serif;
         border-radius: 8px;
-        padding: 6px 10px;
     }
 """
-_BUBBLE_AI = """
-    QLabel {
+_BUBBLE_AI_STYLE = """
+    QFrame#bubble {
         background: rgba(255,255,255,0.05);
-        color: rgba(200,255,200,0.9);
-        font-size:11pt;
-        font-family: 'Segoe UI', sans-serif;
         border-radius: 8px;
-        padding: 6px 10px;
+    }
+"""
+_COPY_BTN_STYLE = """
+    QPushButton {
+        background: rgba(255,255,255,0.07);
+        color: rgba(255,255,255,0.55);
+        border: none;
+        border-radius: 3px;
+        font-size: 8pt;
+        font-family: 'Consolas', monospace;
+        padding: 1px 6px;
+    }
+    QPushButton:hover {
+        background: rgba(255,255,255,0.18);
+        color: rgba(255,255,255,0.9);
     }
 """
 
+_HTML_TEMPLATE = """<!DOCTYPE html>
+<html>
+<head>
+<style>
+body {{
+    color: {text_color};
+    font-family: 'Segoe UI', sans-serif;
+    font-size: 10.5pt;
+    margin: 0;
+    padding: 0;
+}}
+p {{ margin: 0 0 6px 0; }}
+p:last-child {{ margin-bottom: 0; }}
+a {{ color: #78c8ff; text-decoration: underline; }}
+code {{
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 9.5pt;
+    background-color: rgba(255, 255, 255, 0.08);
+    padding: 1px 3px;
+}}
+pre {{
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 9pt;
+    background-color: #1c1e26;
+    padding: 6px;
+    margin: 4px 0;
+    white-space: pre-wrap;
+}}
+.codehilite {{
+    background-color: #1c1e26;
+    padding: 6px;
+    margin: 4px 0;
+}}
+.codehilite pre {{
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+}}
+ul, ol {{ margin: 2px 0 6px 16px; padding-left: 8px; }}
+li {{ margin: 1px 0; }}
+h1, h2, h3, h4 {{ color: #d8f0ff; margin: 6px 0 4px 0; }}
+blockquote {{
+    border-left: 2px solid rgba(120, 200, 255, 0.45);
+    margin: 4px 0;
+    padding-left: 8px;
+    color: rgba(255, 255, 255, 0.72);
+}}
+table {{
+    border-collapse: collapse;
+    margin: 4px 0;
+}}
+th, td {{
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 3px 6px;
+}}
+</style>
+</head>
+<body>{body}</body>
+</html>"""
 
-class _Bubble(QLabel):
+
+def _render_markdown_html(text: str, is_user: bool) -> str | None:
+    """Render Markdown (+ Pygments code highlighting) to styled HTML, or None if unavailable."""
+    if not _HAS_MARKDOWN or _MD_CONVERTER is None:
+        return None
+    _MD_CONVERTER.reset()
+    body = _MD_CONVERTER.convert(text)
+    text_color = "rgba(255,255,255,0.92)" if is_user else "rgba(205,250,210,0.94)"
+    return _HTML_TEMPLATE.format(text_color=text_color, body=body)
+
+
+def _extract_code_blocks(text: str) -> str:
+    """Return concatenated fenced code blocks from Markdown text, or empty string."""
+    blocks = [m.strip("\n") for m in _CODE_BLOCK_RE.findall(text)]
+    return "\n\n".join(blocks)
+
+
+class _ChatBrowser(QTextBrowser):
+    """QTextBrowser that passes Ctrl+Wheel events up for overlay opacity control."""
+
+    def wheelEvent(self, event):
+        mods = event.modifiers() | QApplication.keyboardModifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _ChatScrollArea(QScrollArea):
+    """QScrollArea that passes Ctrl+Wheel events up for overlay opacity control."""
+
+    def wheelEvent(self, event):
+        mods = event.modifiers() | QApplication.keyboardModifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _Bubble(QFrame):
     def __init__(self, text: str, is_user: bool):
-        super().__init__(text)
-        self.setWordWrap(True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self.setStyleSheet(_BUBBLE_USER if is_user else _BUBBLE_AI)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        super().__init__()
+        self.setObjectName("bubble")
+        self._is_user = is_user
+        self._raw_text = text
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(_BUBBLE_USER_STYLE if is_user else _BUBBLE_AI_STYLE)
+
+        lo = QVBoxLayout(self)
+        lo.setContentsMargins(10, 6, 10, 6)
+        lo.setSpacing(3)
+
+        self._copy_btn: QPushButton | None = None
+        self._copy_code_btn: QPushButton | None = None
+        if not is_user:
+            hdr = QHBoxLayout()
+            hdr.setContentsMargins(0, 0, 0, 0)
+            hdr.setSpacing(4)
+            hdr.addStretch()
+
+            self._copy_code_btn = QPushButton("Copy Code")
+            self._copy_code_btn.setFixedHeight(17)
+            self._copy_code_btn.setStyleSheet(_COPY_BTN_STYLE)
+            self._copy_code_btn.clicked.connect(self._copy_code)
+            self._copy_code_btn.hide()
+            hdr.addWidget(self._copy_code_btn)
+
+            self._copy_btn = QPushButton("Copy")
+            self._copy_btn.setFixedHeight(17)
+            self._copy_btn.setStyleSheet(_COPY_BTN_STYLE)
+            self._copy_btn.clicked.connect(self._copy_markdown)
+            hdr.addWidget(self._copy_btn)
+            lo.addLayout(hdr)
+
+        self._browser = _ChatBrowser()
+        self._browser.setOpenExternalLinks(True)
+        self._browser.setReadOnly(True)
+        self._browser.setFrameShape(QFrame.Shape.NoFrame)
+        self._browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._browser.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._browser.setStyleSheet("background: transparent; border: none; color: rgba(255,255,255,0.92);")
+        self._browser.viewport().setAutoFillBackground(False)
+        self._browser.document().setDocumentMargin(1)
+        self._browser.document().documentLayout().documentSizeChanged.connect(
+            lambda _: self._sync_height()
+        )
+        lo.addWidget(self._browser)
+
+        self.set_markdown(text)
+
+    def set_markdown(self, text: str) -> None:
+        self._raw_text = text
+        if self._is_user:
+            escaped = html.escape(text).replace("\n", "<br>")
+            self._browser.setHtml(
+                _HTML_TEMPLATE.format(
+                    text_color="rgba(255,255,255,0.92)",
+                    body=f"<p>{escaped}</p>",
+                )
+            )
+        else:
+            rendered = _render_markdown_html(text, is_user=False)
+            if rendered is not None:
+                self._browser.setHtml(rendered)
+            else:
+                self._browser.document().setMarkdown(text)
+            if self._copy_code_btn is not None:
+                has_code = bool(_extract_code_blocks(text))
+                self._copy_code_btn.setVisible(has_code)
+        self._sync_height()
+
+    def setText(self, text: str) -> None:
+        self.set_markdown(text)
+
+    def _copy_markdown(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._raw_text)
+        if self._copy_btn is not None:
+            self._copy_btn.setText("Copied!")
+            QTimer.singleShot(1400, lambda: self._reset_btn(self._copy_btn, "Copy"))
+
+    def _copy_code(self) -> None:
+        code = _extract_code_blocks(self._raw_text)
+        if not code:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+        if self._copy_code_btn is not None:
+            self._copy_code_btn.setText("Copied!")
+            QTimer.singleShot(1400, lambda: self._reset_btn(self._copy_code_btn, "Copy Code"))
+
+    @staticmethod
+    def _reset_btn(btn: QPushButton | None, label: str) -> None:
+        if btn is not None:
+            try:
+                btn.setText(label)
+            except RuntimeError:
+                pass
+
+    def _sync_height(self) -> None:
+        w = self._browser.viewport().width()
+        if w <= 20:
+            w = max(self.width() - 20, 280)
+        doc = self._browser.document()
+        doc.setTextWidth(w)
+        h = int(math.ceil(doc.size().height())) + 4
+        self._browser.setFixedHeight(max(20, h))
+        self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_height()
 
 
 class _ModelFetcher(QThread):
-    """Background thread that fetches installed Ollama models via httpx."""
+    """Background thread that fetches installed models via httpx (Ollama or OpenAI-compat)."""
     models_fetched = pyqtSignal(list)
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, engine_type: str = "ollama", api_key: str = ""):
         super().__init__()
         self._base_url = base_url.rstrip("/")
+        self._engine_type = engine_type
+        self._api_key = api_key
 
     def run(self):
         try:
             with httpx.Client(timeout=5.0) as client:
-                resp = client.get(f"{self._base_url}/api/tags")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    names = [m.get("name", "") for m in data.get("models", [])]
-                    self.models_fetched.emit([n for n in names if n])
+                if self._engine_type == "openai_compat":
+                    url = (
+                        f"{self._base_url}/models"
+                        if self._base_url.endswith("/v1")
+                        else f"{self._base_url}/v1/models"
+                    )
+                    headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+                    resp = client.get(url, headers=headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        names = [m.get("id", "") for m in data.get("data", [])]
+                        self.models_fetched.emit([n for n in names if n])
+                    else:
+                        logger.error(f"[ModelFetcher] status={resp.status_code}")
+                        self.models_fetched.emit([])
                 else:
-                    logger.error(f"[ModelFetcher] status={resp.status_code}")
-                    self.models_fetched.emit([])
+                    resp = client.get(f"{self._base_url}/api/tags")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        names = [m.get("name", "") for m in data.get("models", [])]
+                        self.models_fetched.emit([n for n in names if n])
+                    else:
+                        logger.error(f"[ModelFetcher] status={resp.status_code}")
+                        self.models_fetched.emit([])
         except Exception as e:
             logger.error(f"[ModelFetcher] failed: {e}")
             self.models_fetched.emit([])
@@ -83,6 +343,11 @@ class OllamaWidget(QWidget):
         self._current_bubble: _Bubble | None = None
         self._current_text = ""
 
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(150)
+        self._render_timer.timeout.connect(self._flush_streaming_render)
+
         self._build()
         # Load available Ollama models asynchronously
         self._load_available_models()
@@ -98,18 +363,28 @@ class OllamaWidget(QWidget):
 
         # Header
         hdr = QWidget(); hdr.setStyleSheet("background:rgba(255,255,255,0.03);")
-        hl = QHBoxLayout(hdr); hl.setContentsMargins(12,5,12,5)
-        title = QLabel("OLLAMA")
+        hl = QHBoxLayout(hdr); hl.setContentsMargins(10,5,10,5); hl.setSpacing(4)
+        engine_type = str(self.config.get("ai_engine", "ollama") or "ollama").lower()
+        title = QLabel("OPENAI" if engine_type == "openai_compat" else "OLLAMA")
         title.setStyleSheet("color:rgba(255,255,255,0.35);font-size:9pt;font-family:'Consolas',monospace;letter-spacing:2px;background:transparent;")
         hl.addWidget(title); hl.addStretch()
 
+        # Preset selection combo box
+        self._preset_combo = QComboBox()
+        self._preset_combo.setStyleSheet("color:rgba(160,220,255,0.9);font-size:8.5pt;font-family:'Consolas',monospace;background:rgba(255,255,255,0.07);border:none;border-radius:3px;padding:2px 4px;")
+        self._preset_combo.setToolTip("Switch persona / system prompt preset")
+        self._populate_presets()
+        self._preset_combo.currentTextChanged.connect(self._on_preset_change)
+        hl.addWidget(self._preset_combo)
+
         # Model selection combo box
         self._model_combo = QComboBox()
-        self._model_combo.setStyleSheet("color:rgba(255,255,255,0.9);font-size:9pt;font-family:'Consolas',monospace;background:rgba(255,255,255,0.07);border:none;border-radius:3px;padding:2px 4px;")
+        self._model_combo.setStyleSheet("color:rgba(255,255,255,0.9);font-size:8.5pt;font-family:'Consolas',monospace;background:rgba(255,255,255,0.07);border:none;border-radius:3px;padding:2px 4px;")
         hl.addWidget(self._model_combo)
         # Description label for selected model
         self._model_desc_lbl = QLabel()
-        self._model_desc_lbl.setStyleSheet("color:rgba(255,255,255,0.5);font-size:8pt;font-family:'Consolas',monospace;background:transparent;")
+        self._model_desc_lbl.setMaximumWidth(95)
+        self._model_desc_lbl.setStyleSheet("color:rgba(255,255,255,0.45);font-size:8pt;font-family:'Consolas',monospace;background:transparent;")
         hl.addWidget(self._model_desc_lbl)
         # Connect change signal
         self._model_combo.currentTextChanged.connect(self._on_model_change)
@@ -126,7 +401,7 @@ class OllamaWidget(QWidget):
         lo.addWidget(hdr)
 
         # Message scroll area
-        self._scroll = QScrollArea()
+        self._scroll = _ChatScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setMinimumHeight(140)
@@ -232,23 +507,71 @@ class OllamaWidget(QWidget):
         except Exception as e:
             logger.error(f"[OllamaWidget] Failed to process incoming OCR text: {e}")
 
+    @pyqtSlot(bytes)
+    def receive_image(self, image_bytes: bytes):
+        if not image_bytes:
+            return
+        try:
+            b64_img = base64.b64encode(image_bytes).decode("ascii")
+            vision_model = self.config.get("ollama_vision_model", "llama3.2-vision")
+            typed = self._input.text().strip()
+            self._input.clear()
+            prompt = typed or self.config.get(
+                "ollama_vlm_prompt",
+                "Analyze this screenshot and answer any question or explain what is shown clearly and concisely.",
+            )
+
+            self._send_btn.setEnabled(False)
+            if self._placeholder.isVisible():
+                self._placeholder.hide()
+
+            self._add_bubble(f"[VLM · {vision_model}] {prompt}", is_user=True)
+            self._current_text = ""
+            self._current_bubble = _Bubble("…", is_user=False)
+            self._msg_lo.insertWidget(self._msg_lo.count() - 1, self._current_bubble)
+            self._scroll_bottom()
+
+            self._client.send_message(prompt, images=[b64_img], model=vision_model)
+            logger.info(f"[OllamaWidget] Dispatched VLM request with model={vision_model}")
+        except Exception as e:
+            logger.error(f"[OllamaWidget] Failed to process incoming VLM image: {e}")
+
     @pyqtSlot(str)
     def _on_token(self, token: str):
+        had_text = bool(self._current_text)
         self._current_text += token
         if self._current_bubble:
-            self._current_bubble.setText(self._current_text)
-        self._scroll_bottom()
+            if not had_text:
+                self._current_bubble.set_markdown(self._current_text)
+                self._scroll_bottom()
+            elif not self._render_timer.isActive():
+                self._render_timer.start()
+
+    def _flush_streaming_render(self) -> None:
+        if self._current_bubble and self._current_text:
+            self._current_bubble.set_markdown(self._current_text)
+            self._scroll_bottom()
 
     @pyqtSlot(str)
     def _on_done(self, full: str):
+        self._render_timer.stop()
+        final_text = full or self._current_text
+        if self._current_bubble and final_text:
+            self._current_bubble.set_markdown(final_text)
         self._current_bubble = None
         self._current_text = ""
         self._send_btn.setEnabled(True)
+        self._scroll_bottom()
 
     @pyqtSlot(str)
     def _on_error(self, msg: str):
-        self._add_bubble(f"⚠ {msg}", is_user=False)
+        self._render_timer.stop()
+        if self._current_bubble is not None and self._current_text == "":
+            self._current_bubble.set_markdown(f"⚠ {msg}")
+        else:
+            self._add_bubble(f"⚠ {msg}", is_user=False)
         self._current_bubble = None
+        self._current_text = ""
         self._send_btn.setEnabled(True)
 
     @pyqtSlot(str)
@@ -261,7 +584,20 @@ class OllamaWidget(QWidget):
         self._msg_lo.insertWidget(self._msg_lo.count()-1, b)
         self._scroll_bottom()
 
+    def cancel_active_stream(self) -> None:
+        """Cancel any in-flight AI HTTP stream and reset UI input state."""
+        self._render_timer.stop()
+        if hasattr(self._client, "cancel"):
+            self._client.cancel()
+        self._current_bubble = None
+        self._current_text = ""
+        self._send_btn.setEnabled(True)
+
+    def clear_history(self) -> None:
+        self._clear()
+
     def _clear(self):
+        self.cancel_active_stream()
         self._client.clear_history()
         for i in reversed(range(self._msg_lo.count())):
             w = self._msg_lo.itemAt(i).widget()
@@ -273,44 +609,87 @@ class OllamaWidget(QWidget):
             self._scroll.verticalScrollBar().maximum()))
 
     # ---------------------------------------------------------------------
-    # Model selection handling (background QThread)
+    # Preset & Model selection handling
     # ---------------------------------------------------------------------
+    def _populate_presets(self) -> None:
+        presets = self.config.get("presets", {}) or {}
+        self._preset_combo.blockSignals(True)
+        self._preset_combo.clear()
+        if isinstance(presets, dict) and presets:
+            self._preset_combo.addItems(list(presets.keys()))
+            active = self.config.get("active_preset", "")
+            if active in presets:
+                self._preset_combo.setCurrentText(active)
+        self._preset_combo.blockSignals(False)
+
+    def _on_preset_change(self, preset_name: str) -> None:
+        presets = self.config.get("presets", {}) or {}
+        preset = presets.get(preset_name)
+        if not isinstance(preset, dict):
+            return
+        logger.info(f"[OllamaWidget] Preset changed to {preset_name}")
+        updates = {"active_preset": preset_name}
+        if "system_prompt" in preset:
+            updates["ollama_system_prompt"] = preset["system_prompt"]
+        if "temperature" in preset:
+            updates["ollama_temperature"] = preset["temperature"]
+        self.config.set_many(updates)
+        self._clear()
+
+    def _model_config_key(self) -> str:
+        engine_type = str(self.config.get("ai_engine", "ollama") or "ollama").lower()
+        return "openai_model" if engine_type == "openai_compat" else "ollama_model"
+
     def _on_model_change(self, model_name: str):
         """Handle user selecting a different model from the combo box."""
         logger.info(f"[OllamaWidget] Model changed to {model_name}")
-        # Update client and persist selection
         self._client.set_model(model_name)
-        self.config.set("ollama_model", model_name)
-        # Update description label
-        desc = self._MODEL_DESCRIPTIONS.get(model_name, "No description available")
+        self.config.set(self._model_config_key(), model_name)
+        desc = self._MODEL_DESCRIPTIONS.get(model_name, "")
         self._model_desc_lbl.setText(desc)
-        # Clear chat history on model change
+        self._model_combo.setToolTip(desc or model_name)
         self._clear()
 
     def _load_available_models(self):
-        """Spawn a background QThread to fetch installed Ollama models."""
-        base_url = self.config.get("ollama_base", "http://localhost:11434")
-        self._model_fetcher = _ModelFetcher(base_url)
+        """Spawn a background QThread to fetch installed models."""
+        engine_type = str(self.config.get("ai_engine", "ollama") or "ollama").lower()
+        if engine_type == "openai_compat":
+            base_url = self.config.get("openai_base_url", "http://localhost:1234")
+            api_key = self.config.get("openai_api_key", "")
+        else:
+            base_url = self.config.get("ollama_base_url", "http://localhost:11434")
+            api_key = ""
+        self._model_fetcher = _ModelFetcher(base_url, engine_type=engine_type, api_key=api_key)
         self._model_fetcher.models_fetched.connect(self._on_models_fetched)
         self._model_fetcher.start()
 
     @pyqtSlot(list)
     def _on_models_fetched(self, models: list):
         """Populate combo box once background fetch completes."""
+        model_key = self._model_config_key()
+        default_model = "gpt-4o-mini" if model_key == "openai_model" else "llama3"
+        self._model_combo.blockSignals(True)
         self._model_combo.clear()
         if models:
             self._model_combo.addItems(models)
-            current = self.config.get("ollama_model", "llama3")
+            current = self.config.get(model_key, default_model)
             if current in models:
                 self._model_combo.setCurrentText(current)
             else:
                 self._model_combo.setCurrentIndex(0)
-            self._on_model_change(self._model_combo.currentText())
+            selected = self._model_combo.currentText()
+            self._client.set_model(selected)
+            desc = self._MODEL_DESCRIPTIONS.get(selected, "")
+            self._model_desc_lbl.setText(desc)
+            self._model_combo.setToolTip(desc or selected)
         else:
-            # Fallback: add the configured model so the combo isn't empty
-            fallback = self.config.get("ollama_model", "llama3")
+            fallback = self.config.get(model_key, default_model)
             self._model_combo.addItem(fallback)
             self._model_combo.setCurrentText(fallback)
+            desc = self._MODEL_DESCRIPTIONS.get(fallback, "")
+            self._model_desc_lbl.setText(desc)
+            self._model_combo.setToolTip(desc or fallback)
+        self._model_combo.blockSignals(False)
 
     # Mapping of known model names to short descriptions
     _MODEL_DESCRIPTIONS = {

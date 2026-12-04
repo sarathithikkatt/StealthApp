@@ -1,6 +1,6 @@
 # StealthApp (StealthAssistant)
 
-**StealthApp** is a transparent, always-on-top, screen-capture-excluded desktop AI assistant built with PyQt6. It combines **on-screen OCR** (Tesseract), **local voice transcription** (`faster-whisper`), and **streaming local LLM chat** ([Ollama](https://ollama.com/)) inside a discreet HUD overlay that remains invisible to screen-sharing and recording software—with all audio, screenshots, and prompts processed entirely on your machine.
+**StealthApp** is a transparent, always-on-top, screen-capture-excluded desktop AI assistant built with PyQt6. It combines **silent window & region capture** (Tesseract OCR or Vision LLMs), **local microphone + WASAPI system audio transcription** (`faster-whisper` with optional GPU acceleration and VAD auto-chunking), and **streaming Markdown LLM chat** ([Ollama](https://ollama.com/) or any OpenAI-compatible server) inside a discreet HUD overlay that remains invisible to screen-sharing and recording software.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/6992cfde-910d-4c52-bae0-e30df7436261" width="700" alt="StealthAssistant overlay captured externally" />
@@ -14,31 +14,33 @@
 Standard AI assistants and browser chats steal window focus, clutter your taskbar, and show up whenever you share your screen or record your desktop. **StealthApp** solves that by running as a frameless, semi-transparent desktop overlay (`StealthAssistant`) that:
 
 1. **Stays invisible to capture tools** (OBS, Discord, Zoom, Microsoft Teams, screen recorders) via OS-level display affinity APIs.
-2. **Stays out of your way** by letting mouse clicks pass straight through to underlying apps until you hold `ALT` to interact with it.
-3. **Sees and hears on demand** by extracting text from Chrome, Microsoft Teams, or your full screen and transcribing microphone input locally, then piping either directly into your local Ollama model.
+2. **Stays out of your way** with zero-flicker pass-through mode, hold-`ALT` (or `Option` on macOS) interactivity, a persistent interactive lock toggle (`Ctrl+Shift+I`), on-the-fly opacity (`Ctrl+Wheel`), and corner resizing.
+3. **Sees and hears silently on demand** via Win32 `PrintWindow` background capture, fullscreen region snipping (`Ctrl+Shift+S`), OCR or multimodal VLM routing, and mixed microphone + WASAPI system loopback transcription.
+4. **Runs locally or against OpenAI-compatible APIs** with persona presets, context-budget trimming, syntax-highlighted Markdown bubbles with one-click copy, and an instant panic clear hotkey (`Ctrl+Shift+X`).
 
 ### How Everything Connects
 
 ```mermaid
 flowchart LR
     subgraph Overlay["OverlayWindow (Capture-Excluded & Click-Through)"]
-        HB["HeaderBar<br/>Hide / Quit"]
-        AW["AudioWidget<br/>VU Meter · Mic Selector"]
-        VW["VisionWidget<br/>Chrome · Teams · Screen"]
-        OW["OllamaWidget<br/>Model Picker · Streaming Chat"]
+        HB["HeaderBar & Preflight Banner"]
+        AW["AudioWidget (Mic / System / Both · VAD · VU Meter)"]
+        VW["VisionWidget (Chrome · Teams · Screen · Snip · OCR/VLM)"]
+        OW["OllamaWidget (Presets · Model Picker · Markdown Chat)"]
     end
 
-    MIC["Microphone Input"] -->|"Native Rate → 16 kHz PCM"| AR["AudioRecorder"]
+    MIC["Mic & WASAPI Loopback"] -->|"Resample to 16 kHz + Mix + VAD"| AR["AudioRecorder"]
     AR -->|"chunk_ready"| TW["TranscriptionWorker"]
-    TW <-->|"JSON lines (stdin/stdout)"| SUB["Isolated Subprocess<br/>faster-whisper (CPU int8)"]
+    TW <-->|"JSON lines (stdin/stdout)"| SUB["Isolated Subprocess (faster-whisper auto / CPU int8)"]
     TW -->|"text_ready"| AW
     AW -->|"text_transcribed"| OW
 
-    WIN["Target Window / Screen"] -->|"ImageGrab / grabWindow"| VW
-    VW -->|"PNG bytes"| OCR["OCRWorker (QThread)<br/>pytesseract"]
+    WIN["Target Window / SnipOverlay"] -->|"PrintWindow / grabWindow"| VW
+    VW -->|"OCR mode"| OCR["OCRWorker (pytesseract)"]
     OCR -->|"text_extracted"| OW
+    VW -->|"VLM mode (PNG bytes)"| OW
 
-    OW <-->|"HTTP Streaming (/api/chat, /api/tags)"| OLLAMA["Local Ollama Server<br/>localhost:11434"]
+    OW <-->|"HTTP Streaming"| AI["Ollama (/api/chat) or OpenAI-Compat (/v1/chat/completions)"]
 ```
 
 ---
@@ -46,68 +48,53 @@ flowchart LR
 ## Features & Why They Exist
 
 ### 1. OS-Level Screen-Capture Exclusion
-- **What it does**: Marks the overlay window as non-capturable immediately after startup (`src/stealthapp/core/capture_exclusion.py`):
+- **What it does** (`src/stealthapp/core/capture_exclusion.py`):
   - **Windows**: Calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` (`0x00000011`).
-  - **macOS**: Sets `NSWindow.sharingType = NSWindowSharingNone` via PyObjC (`pyobjc-framework-Cocoa`).
+  - **macOS**: Resolves the `NSWindow` from `widget.winId()` via `get_macos_nswindow()` (`objc.objc_object`) and sets `NSWindow.sharingType = NSWindowSharingNone`.
   - **Linux**: Sets `_NET_WM_BYPASS_COMPOSITOR` on X11 (best-effort via `python-xlib`) and logs KWin window-rule instructions for KDE/Wayland users.
-- **Why it is there**: Software like OBS, Zoom, Teams, and Discord captures the desktop compositor frame. Without OS-level exclusion, an always-on-top assistant would appear in shared screens and recordings. Setting display affinity at the window-manager level ensures only your physical monitor displays the overlay.
+- **Why it is there**: Screen-sharing apps capture the desktop compositor frame. Setting display affinity at the window-manager level ensures only your physical display shows the overlay.
 
-### 2. Zero-Flicker Click-Through & Hold-`ALT` Interactivity
+### 2. Zero-Flicker Click-Through, Interactive Lock, Opacity & Resize
 - **What it does** (`src/stealthapp/core/overlay_window.py`):
   - Launches frameless, always-on-top, translucent (`WA_TranslucentBackground`), and hidden from the taskbar (`Qt.WindowType.Tool`).
-  - Starts in **pass-through mode** using Win32 extended styles `WS_EX_LAYERED | WS_EX_TRANSPARENT`.
-  - Polls the Windows `ALT` key (`VK_MENU`) every `50 ms` via `GetAsyncKeyState`: holding `ALT` removes `WS_EX_TRANSPARENT` and turns the hint bar green so you can click buttons, type, scroll, or select text; releasing `ALT` restores pass-through immediately.
-  - Registers a global `Ctrl+H` hotkey (`RegisterHotKey` on a dedicated `WM_HOTKEY` thread) to toggle visibility anytime, plus `Ctrl+Drag` to move the overlay and persist `overlay_x` / `overlay_y` in `config.json`.
-- **Why it is there**:
-  - **Why Win32 `SetWindowLongPtrW` instead of Qt's `WindowTransparentForInput`?** Toggling Qt's transparent-input flag forces Qt to re-show the window, producing noticeable flicker. Flipping `WS_EX_TRANSPARENT` directly at the Win32 layer is instantaneous and zero-flicker.
-  - **Why global key polling & `RegisterHotKey`?** While in pass-through mode or working inside another/fullscreen application, that external app owns keyboard focus, so Qt never receives key press/release events. System-level polling and `WM_HOTKEY` guarantee `ALT` and `Ctrl+H` work regardless of which window is focused.
-  - **Why `Qt.WindowType.Tool`?** Prevents the overlay from appearing as a separate window in the Windows taskbar or `Alt+Tab` switcher.
+  - **Windows pass-through**: Toggles `WS_EX_LAYERED | WS_EX_TRANSPARENT` via `SetWindowLongPtrW` and polls `VK_MENU` (`ALT`) every `50 ms` via `GetAsyncKeyState`.
+  - **macOS pass-through**: Toggles `ns_window.setIgnoresMouseEvents_(enabled)` and listens for `Option` (`NSEventModifierFlagOption`) via `NSEvent` `NSEventMaskFlagsChanged` global/local monitors.
+  - **Interactive Lock (`Ctrl+Shift+I`)**: Flips `_interactive_locked` so the overlay stays clickable without holding `ALT`. The bottom hint bar distinguishes **Gray** (Pass-Through), **Green** (Hold-ALT), and **Blue** (Interactive Locked).
+  - **Global Win32 hotkeys (`WM_HOTKEY` thread)**: `Ctrl+H` (hide/show), `Ctrl+Shift+I` (interactive lock), `Ctrl+Shift+S` (region snip), `Ctrl+Space` with `Alt+M` fallback (push-to-talk), and `Ctrl+Shift+X` (panic clear).
+  - **On-the-fly opacity & resize**: `Ctrl + Scroll Wheel` adjusts opacity between `0.30` and `1.0` in `0.05` increments; a bottom-right `QSizeGrip` resizes the overlay and `Ctrl + Drag` repositions it. Geometry and opacity changes are debounce-saved (`500 ms`) to `config.json`.
+- **Why it is there**: Win32/Cocoa input-transparency toggles avoid Qt window re-show flicker, global hotkeys work even when another fullscreen app owns focus, and persistent lock/opacity/resize let you tune readability without editing config files.
 
-### 3. Targeted Window Capture & Background OCR
-- **What it does** (`src/stealthapp/widgets/vision_widget.py`, `src/stealthapp/ai/ocr_worker.py`):
-  - Provides one-click **Capture Chrome**, **Capture Teams**, and **Capture Screen** buttons.
-  - For Chrome/Teams on Windows: locates the visible target window (`EnumWindows`), saves the currently active foreground `HWND`, brings the target window forward briefly (`0.3 s`) to ensure a fresh render, captures its bounding box, and immediately restores focus to your previous window.
-  - Uses a multi-stage capture pipeline (`PIL.ImageGrab.grab` → `QScreen.grabWindow(hwnd)` → full-screen grab + crop) and saves a debug copy to `last_capture.png`.
-  - Rejects empty/uniform captures (`std_dev < 15` with extreme brightness/darkness), extracts text asynchronously via `pytesseract` in a background thread, prepends `ollama_ocr_prompt`, and dispatches the result directly to Ollama.
-- **Why it is there**:
-  - **Why targeted window buttons with focus restore?** Capturing the full desktop picks up sidebars, desktop icons, and unrelated text that degrade OCR quality. Targeting a specific browser or meeting window—and restoring your previous window focus automatically—captures clean text without making you manually crop or switch windows.
-  - **Why the 3-step capture fallback?** Hardware-accelerated Chromium/Electron windows (Chrome, Teams) frequently return blank frames from Qt's `grabWindow(hwnd)` on Windows. Trying `ImageGrab` first and falling back to full-screen crop prevents silent capture failures.
-  - **Why blank-image detection and a structured `ollama_ocr_prompt`?** Stops garbage/empty screenshots from wasting inference time, and instructs the local LLM to clean OCR noise, restate the question clearly, state assumptions, and reason step-by-step.
-  - **Why serialize to PNG bytes in a worker thread?** `QPixmap` objects are not safe across threads; converting to PNG bytes lets Tesseract run off the GUI thread so the overlay stays responsive.
+### 3. Silent Window Capture, Region Snip, Privacy Guard & OCR / VLM
+- **What it does** (`src/stealthapp/widgets/vision_widget.py`, `src/stealthapp/widgets/snip_overlay.py`, `src/stealthapp/ai/ocr_worker.py`):
+  - **Silent `PrintWindow` capture**: **Chrome**, **Teams**, and **Screen** buttons capture target windows silently in the background via Win32 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` (`0x00000002`) without stealing foreground focus or sleeping. Falls back to `PIL.ImageGrab` / `QScreen.grabWindow` only if `PrintWindow` fails or triggers the blank-image guard (`std_dev < 15`).
+  - **Region Snip (`Snip` button or `Ctrl+Shift+S`)**: Launches a fullscreen translucent crosshair overlay (`SnipOverlay`) that captures the dragged `QRect` via `QApplication.primaryScreen().grabWindow(0, x, y, w, h)` and routes the PNG bytes into the active OCR/VLM pipeline.
+  - **Privacy Guard**: Captured images are never written to disk (`last_capture.png`) unless `"debug": true` is explicitly set in `config.json`.
+  - **OCR & VLM modes**: Toggle **OCR** / **VLM** in the Vision header (`vision_mode`: `"ocr"` or `"vlm"`). OCR mode extracts text asynchronously with `pytesseract` + `ollama_ocr_prompt`; VLM mode skips Tesseract and emits `image_captured(bytes)` directly to `OllamaWidget` using `ollama_vision_model` (or OpenAI multimodal `image_url`).
+- **Why it is there**: Background `PrintWindow` avoids visibly flashing target windows during a call, `SnipOverlay` lets you isolate just a single code block or diagram, privacy guarding keeps screenshots in memory by default, and VLM mode handles diagrams/math/UI that text OCR misses.
 
-### 4. Isolated Microphone Capture & Local Whisper Transcription
+### 4. Microphone + WASAPI System Loopback, VAD Chunking & GPU Whisper
 - **What it does** (`src/stealthapp/widgets/audio_widget.py`, `src/stealthapp/audio/recorder.py`, `src/stealthapp/ai/transcript.py`, `src/stealthapp/ai/_transcription_process.py`):
-  - Includes a live 20-bar color-coded **VU meter** (green → yellow → red with smooth decay), **Start Mic** / **Stop Mic** toggle, and an input **Device dropdown + refresh (`⟳`)** button showing available microphones, default device, and sample rates.
-  - Captures mono audio at the selected device's native sample rate while active, resamples to `16 kHz` (using `scipy.signal.resample` with a linear-interpolation fallback) when you stop recording, and sends 16-bit PCM chunks via base64 JSON lines to a separate child subprocess (`_transcription_process.py`) running `faster-whisper` (`device="cpu"`, `compute_type="int8"`, `vad_filter=True`, `beam_size=5`, `best_of=5`, configurable `whisper_initial_prompt`).
-  - Automatically appends the transcribed text to the Ollama chat input and submits it.
-  - If `audio_enabled` is `false` (or until clicked), Whisper model loading is deferred until you press **Start Mic**. When `debug: true`, timestamps and transcripts are also appended to `transcripts.txt`.
-- **Why it is there**:
-  - **Why run `faster-whisper` in a child subprocess?** Native ML/CTranslate2 libraries are memory-heavy and can experience native segfaults or stall the Python GIL. Isolating Whisper behind a `stdin`/`stdout` JSON protocol keeps the PyQt6 UI responsive and prevents an audio/model crash from taking down the entire overlay.
-  - **Why record at native device rate and resample afterward?** Many Windows microphones and Bluetooth headsets reject `16 kHz` streams or produce distorted audio if forced out of their native sample rate. Recording natively and downsampling afterward ensures reliable capture while still feeding Whisper the `16 kHz` audio it expects.
-  - **Why deferred model loading & `vad_filter=True`?** Deferring startup loading saves RAM and startup time when you only need screen OCR or text chat, while VAD filtering strips dead silence and `whisper_initial_prompt` improves recognition of your accent or domain vocabulary.
-  - **Why include a live VU meter and device selector?** Lets you verify your microphone is picking up audio before speaking without opening system sound settings.
+  - **Audio source modes (`Mic`, `System`, `Both`)**:
+    - `"mic"`: Captures from the selected microphone via `sounddevice`.
+    - `"system"`: Captures desktop/meeting audio on Windows via `PyAudioWPatch` WASAPI loopback (`get_default_wasapi_loopback()` and `get_loopback_device_info_generator()`).
+    - `"both"`: Opens microphone and WASAPI loopback streams simultaneously, aligns and resamples both to `16 kHz`, and mixes with `np.clip((mic_f32 + sys_f32) * 0.5, -1.0, 1.0)`.
+  - **VAD auto-chunking & Push-to-Talk**: When **VAD** (`audio_continuous_mode`) is enabled, monitors frame RMS (`audio_vad_threshold`) and automatically emits `chunk_ready` after speech followed by `~1.0 s` of silence (`audio_silence_seconds`) or `audio_chunk_seconds` elapsed—no manual stop click needed. Global `Ctrl+Space` (or `Alt+M`) toggles recording anytime.
+  - **Isolated Whisper with GPU fallback**: Sends `whisper_device` (`"auto"`) and `whisper_compute_type` (`"auto"`) to `_transcription_process.py`. Wraps `WhisperModel` loading (and first-inference execution) in a `try/except` fallback to `device="cpu", compute_type="int8"` with a warning log if CUDA/cuDNN is unavailable.
+- **Why it is there**: Capturing both mic and system audio unlocks live meeting/interview transcription, VAD eliminates manual clicking during long calls, and subprocess isolation + GPU fallback prevent native CTranslate2/CUDA errors from crashing the overlay.
 
-### 5. Local Streaming LLM Chat & Dynamic Model Switching
-- **What it does** (`src/stealthapp/widgets/ollama_widget.py`, `src/stealthapp/ai/ollama_client.py`):
-  - Streams responses token-by-token from your local Ollama server (`/api/chat`) into mouse-selectable chat bubbles while preserving multi-turn conversation history.
-  - Fetches installed local models asynchronously on startup via `GET /api/tags`, populates a live model selector dropdown with brief model descriptions (`llama3`, `codellama`, `mistral`, `mixtral`, `gemma`, `phi3`, `qwen`, `deepseek-coder`, `neural-chat`, `orca-mini`, etc.), and persists changes to `config.json`.
-  - Shows real-time Ollama connectivity via a status dot (green = `ready`, yellow = `thinking`, red = `offline`) and includes a `✕ clear` button to reset chat history.
-- **Why it is there**:
-  - **Why stream tokens incrementally?** Reading words as they generate drastically reduces perceived latency when referencing the overlay in real time.
-  - **Why live `/api/tags` discovery and model switching?** Different moments need different models—e.g., a fast small model (`phi3:mini`, `mistral`) for spoken Q&A versus a code/reasoning model (`codellama`, `llama3`) for OCR problems. Switching models automatically clears prior history so prompts don't bleed across contexts.
-  - **Why Ollama exclusively?** Keeps 100% of your screen captures, voice transcripts, and queries off the cloud with zero API keys or subscription dependencies.
+### 5. Streaming Markdown Chat, Presets, Context Budget, OpenAI-Compat & Panic
+- **What it does** (`src/stealthapp/widgets/ollama_widget.py`, `src/stealthapp/ai/ollama_client.py`, `src/stealthapp/ai/openai_compat_client.py`, `src/stealthapp/ai/base.py`, `src/stealthapp/ai/factory.py`):
+  - **Markdown & Copy buttons**: Renders assistant responses in auto-sizing `QTextBrowser` bubbles using `markdown` + `Pygments` (`monokai` inline highlighting, with `QTextDocument.setMarkdown()` fallback), throttled every `~150 ms` during streaming and finalized on completion. Every assistant bubble includes a top-right **Copy** button (raw Markdown) and **Copy Code** button (extracted fenced code blocks when present).
+  - **Prompt & Persona Presets**: Header preset dropdown (`General`, `Coding`, `Meeting Notes`, `Concise`) swaps `ollama_system_prompt` and `ollama_temperature` and clears prior history.
+  - **Context Window Management**: `trim_messages_to_budget()` enforces `max_context_chars` (`24000` chars / ~6,000 tokens default), keeping the system prompt pinned at index `0` and dropping oldest user/assistant pairs from the front.
+  - **OpenAI-Compatible Backend**: Set `"ai_engine": "openai_compat"` in `config.json` to stream SSE from `{openai_base_url}/v1/chat/completions` (LM Studio, vLLM, Groq, OpenRouter, etc.) with optional Bearer `openai_api_key` and `/v1/models` discovery.
+  - **Panic / Quick-Clear (`Ctrl+Shift+X`)**: Immediately hides the overlay and snip window, cancels any active `httpx` stream, stops active recording, and clears chat history.
 
-### 6. Modular AI Engine Factory
-- **What it does** (`src/stealthapp/ai/base.py`, `src/stealthapp/ai/factory.py`):
-  - Abstracts LLM chat (`AIEngine`), speech-to-text (`Transcriber`), and OCR (`OCRScanner`) behind Qt-signal base interfaces instantiated via `AIEngineFactory` using config keys (`ai_engine`, `transcriber_engine`, `ocr_engine`).
-- **Why it is there**: Separates UI widgets from inference implementations so new local or external engines can be plugged in without rewriting widget code.
-
-### 7. Detached CLI Launcher, Rotating Logs & Crash Diagnostics
-- **What it does** (`src/stealthapp/__main__.py`, `src/stealthapp/app.py`, `src/stealthapp/core/logger.py`):
-  - Provides `stealthapp start [--foreground]`, `stealthapp stop`, and `stealthapp status` commands with PID tracking in `~/.stealthapp/stealthapp.pid`.
-  - On Windows, background `start` launches `pythonw.exe` with `DETACHED_PROCESS | CREATE_NO_WINDOW`.
-  - Logs daily rotating files to `logs/YYYY-MM-DD.log` (30-day retention) and registers native `faulthandler` signals (`SIGSEGV`, `SIGABRT`, `SIGFPE`, `SIGILL`) plus `sys.excepthook` / `threading.excepthook` to write crashes to `crash.log`.
-- **Why it is there**: Running via a normal terminal leaves a visible console window in your taskbar and screen shares. Running detached through `pythonw.exe` keeps the process completely hidden during normal use while `logs/` and `crash.log` (plus `--foreground`) preserve full diagnostics when debugging native libraries or drivers.
+### 6. Startup Preflight, Standalone Windows Build & Tests
+- **What it does** (`src/stealthapp/app.py`, `stealthapp.spec`, `tests/`):
+  - **Startup Preflight**: Runs `shutil.which("tesseract")` and an async `GET /api/tags` (or `/v1/models` for `openai_compat`) check on launch and displays a non-blocking dismissible banner in `OverlayWindow` if a dependency is missing or unreachable.
+  - **Standalone Packaging (`stealthapp.spec`)**: Bundles `faster_whisper`, `ctranslate2`, and `config.example.json` with `console=False`, intercepts `--transcription-worker` at the top of `app.py` before `QApplication` initialization, and strips PyQt6's older MSVC runtime DLLs so `ctranslate2` executes cleanly when frozen.
+  - **Automated Tests (`tests/`)**: `pytest` coverage for `Config`, `AIEngineFactory`, `OCRWorker` blank-frame rejection, `_transcription_process` JSON-lines protocol, audio mixing/VAD, context trimming, SSE parsing, `OverlayWindow` states, and preflight checks.
 
 ---
 
@@ -117,10 +104,11 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Overlay UI (PyQt6)** | Supported | Supported | Supported |
 | **Capture Exclusion** | `WDA_EXCLUDEFROMCAPTURE` | `NSWindowSharingNone` (`pyobjc-framework-Cocoa`) | Best-effort X11 `_NET_WM_BYPASS_COMPOSITOR` / KWin rule |
-| **Click-Through & `ALT` Polling** | `WS_EX_TRANSPARENT` + 50 ms `GetAsyncKeyState` | Not active (Win32-specific) | Not active (Win32-specific) |
-| **Global `Ctrl+H` Hotkey** | System-wide (`RegisterHotKey`) | In-app shortcut (`QShortcut`) | In-app shortcut (`QShortcut`) |
-| **Vision Capture** | Chrome, Teams, Full Screen | Full Screen (`grabWindow(0)`) | Full Screen (`grabWindow(0)`) |
-| **Audio + Whisper + Ollama** | Supported | Supported | Supported |
+| **Click-Through & Modifier Hold** | `WS_EX_TRANSPARENT` + 50 ms `ALT` poll | `setIgnoresMouseEvents_` + `NSEvent` `Option` monitor | In-app interaction |
+| **Global Hotkeys** | System-wide (`WM_HOTKEY` thread) | In-app shortcuts (`QShortcut`) | In-app shortcuts (`QShortcut`) |
+| **Vision Capture** | Silent `PrintWindow` (Chrome/Teams), Full Screen, `SnipOverlay` | Full Screen & `SnipOverlay` (`grabWindow`) | Full Screen & `SnipOverlay` (`grabWindow`) |
+| **Audio + Whisper** | Mic (`sounddevice`) + WASAPI Loopback (`PyAudioWPatch`) | Mic (`sounddevice`) + Whisper | Mic (`sounddevice`) + Whisper |
+| **LLM Backends** | Ollama & OpenAI-compatible | Ollama & OpenAI-compatible | Ollama & OpenAI-compatible |
 | **CLI (`start`/`stop`/`status`)** | Supported (`pythonw.exe` + PID) | Direct launch (`python -m stealthapp.app`) | Direct launch (`python -m stealthapp.app`) |
 
 ---
@@ -129,14 +117,18 @@ flowchart LR
 
 | Input / Control | Action |
 | :--- | :--- |
-| **Hold `ALT`** | Enter **Interactive Mode** (overlay accepts clicks, typing, scrolling, and text selection) |
-| **Release `ALT`** | Return to **Pass-Through Mode** (mouse events fall through to apps underneath) |
-| **`Ctrl + Drag`** | Reposition the overlay window and save coordinates to `config.json` |
+| **Hold `ALT` (`Option` on macOS)** | Enter temporary **Interactive Mode** (**Green** hint); releasing returns to **Pass-Through** (**Gray** hint) |
+| **`Ctrl + Shift + I`** | Toggle persistent **Interactive Lock** (**Blue** hint) so the overlay stays clickable hands-free |
 | **`Ctrl + H`** | Toggle overlay visibility (Hide / Show) |
+| **`Ctrl + Shift + S` / `Snip` button** | Launch fullscreen region snip tool and route captured `QRect` to OCR or VLM |
+| **`Ctrl + Space` (or `Alt + M`)** | Global Push-to-Talk toggle for audio recording |
+| **`Ctrl + Shift + X`** | **Panic Clear** — hide overlay immediately, cancel active AI stream, stop mic, and wipe chat history |
+| **`Ctrl + Scroll Wheel`** | Adjust overlay opacity (`0.30` – `1.0` in `0.05` steps, auto-saved) |
+| **`Ctrl + Drag` / Bottom-right grip** | Reposition overlay / resize overlay (`500 ms` debounced save to `config.json`) |
 | **Header `─` / `✕`** | Hide overlay / Cleanly exit application |
-| **Start Mic / Stop Mic** | Hold/toggle recording on the selected input device; clicking **Stop Mic** resamples audio to `16 kHz`, transcribes via `faster-whisper`, and sends the text to Ollama |
-| **Capture Chrome / Teams / Screen** | Grabs the target window (or full screen), runs Tesseract OCR, wraps text in `ollama_ocr_prompt`, and streams an AI response |
-| **Model Dropdown / `✕ clear`** | Switch the active Ollama model (persisted to `config.json`) or clear chat history |
+| **Audio `Mic`/`System`/`Both` & `VAD`** | Choose microphone, WASAPI system loopback, or mixed capture; toggle automatic VAD chunking |
+| **Vision `OCR` / `VLM` toggle** | Switch between Tesseract OCR (`text_extracted`) and Vision LLM (`image_captured`) |
+| **Preset / Model / `Copy` / `✕ clear`** | Switch persona preset, change model, copy Markdown/code from AI bubbles, or clear chat |
 
 ---
 
@@ -144,14 +136,16 @@ flowchart LR
 
 ### 1. Prerequisites
 - **Python 3.11+** added to your `PATH`
-- **Tesseract OCR** (required for Vision OCR):
+- **Tesseract OCR** (required for OCR mode):
   - **Windows**: [UB Mannheim Installer](https://github.com/UB-Mannheim/tesseract/wiki) or `choco install tesseract`
   - **macOS**: `brew install tesseract`
   - **Linux**: `sudo apt install tesseract-ocr`
-- **Ollama**: [Install Ollama](https://ollama.com/), start the server, and pull at least one model:
+- **Ollama** (or an OpenAI-compatible server like LM Studio / vLLM):
   ```bash
   ollama serve
   ollama pull llama3
+  # Optional for VLM mode:
+  ollama pull llama3.2-vision
   ```
 
 ### 2. Setup
@@ -178,23 +172,16 @@ chmod +x setup.sh
 python -m venv .venv
 # Activate .venv, then:
 pip install -e .
+# Optional dev tools (pytest, ruff, pyinstaller):
+pip install -e ".[dev]"
 cp config.example.json config.json
 ```
 
 ---
 
-## Running StealthApp
+## Running & Building
 
-First activate the virtual environment:
-
-- **Windows (PowerShell)**:
-  ```powershell
-  .venv\Scripts\Activate.ps1
-  ```
-- **macOS / Linux**:
-  ```bash
-  source .venv/bin/activate
-  ```
+First activate the virtual environment (`.venv\Scripts\Activate.ps1` on Windows, `source .venv/bin/activate` on macOS/Linux).
 
 ### CLI Management (Windows)
 
@@ -221,34 +208,66 @@ python -m stealthapp.app
 
 > **Note**: The app reads `config.json` and writes `logs/` / `crash.log` relative to `STEALTHAPP_DIR` if set, or the current working directory otherwise.
 
+### Standalone Windows Build (PyInstaller)
+
+```powershell
+pip install -e ".[dev]"
+pyinstaller --noconfirm stealthapp.spec
+```
+
+Outputs a standalone windowed bundle to `dist\StealthApp\StealthApp.exe` (bundling `faster_whisper`, `ctranslate2`, and `config.example.json`, with `--transcription-worker` subprocess support).
+
+### Running Tests & Lint Checks
+
+```bash
+pytest -v tests/
+ruff check --select F,B,E9 src tests
+```
+
 ---
 
 ## Configuration (`config.json`)
 
-On setup, `config.example.json` is copied to `config.json` (git-ignored). If `config.json` does not exist when the app starts, `Config` auto-generates one from `DEFAULTS` in `src/stealthapp/core/config.py`—seeding from `config.example.json` is recommended because it includes full default prompt templates.
+On setup, `config.example.json` is copied to `config.json` (git-ignored). Missing keys are automatically merged with `DEFAULTS` in `src/stealthapp/core/config.py`.
 
 | Key | Default (`config.example.json` / `config.py`) | Description |
 | :--- | :--- | :--- |
-| `overlay_x`, `overlay_y` | `20`, `20` | Overlay top-left screen coordinates (auto-saved on `Ctrl+Drag`) |
-| `overlay_width`, `overlay_height` | `440`, `750` | Initial overlay dimensions in pixels |
-| `opacity` | `0.93` | Window opacity (`0.0` – `1.0`) |
+| `overlay_x`, `overlay_y` | `20`, `20` | Overlay top-left coordinates (saved on `Ctrl+Drag`) |
+| `overlay_width`, `overlay_height` | `440`, `750` | Overlay dimensions in pixels (saved on resize grip drag) |
+| `opacity` | `0.93` | Window opacity (`0.30` – `1.0`, updated via `Ctrl+Wheel`) |
 | `max_chat_messages` | `60` | Configured chat message cap |
-| `ai_engine` | `"ollama"` | AI backend identifier used by `AIEngineFactory` |
+| `ai_engine` | `"ollama"` | AI backend (`"ollama"` or `"openai_compat"`) |
 | `transcriber_engine` | `"whisper"` | Speech-to-text backend identifier |
 | `ocr_engine` | `"tesseract"` | OCR backend identifier |
-| `audio_enabled` | `true` (example) / `false` (code default) | Auto-loads Whisper and starts microphone recording on launch when `true` |
-| `audio_device_index` | `null` | SoundDevice input index (`null` selects system default; updated via UI dropdown) |
+| `vision_mode` | `"ocr"` | Vision pipeline mode (`"ocr"` or `"vlm"`) |
+| `ollama_vision_model` | `"llama3.2-vision"` | Model used when `vision_mode` is `"vlm"` |
+| `audio_enabled` | `false` | Auto-loads Whisper and starts recording on launch when `true` |
+| `audio_source_mode` | `"mic"` | Audio source (`"mic"`, `"system"`, or `"both"`) |
+| `audio_device_index` | `null` | `sounddevice` mic input index (`null` selects default) |
+| `audio_loopback_device_index` | `null` | WASAPI loopback output index on Windows (`null` selects default) |
 | `audio_sample_rate` | `16000` | Target sample rate in Hz sent to Whisper |
-| `audio_auto_resample` | `true` | Automatically resamples from the microphone's native rate to `audio_sample_rate` |
-| `audio_chunk_seconds` | `5` | Configured audio chunk duration parameter |
-| `whisper_model` | `"base"` | `faster-whisper` model size passed on load (e.g., `tiny`, `base`, `small`, `medium`) |
-| `whisper_initial_prompt` | `"This is a conversation in Indian English."` | Bias prompt passed to `faster-whisper` for context/accent accuracy |
+| `audio_auto_resample` | `true` | Automatically resamples native stream rate to `audio_sample_rate` |
+| `audio_chunk_seconds` | `5` | Maximum chunk duration in seconds for continuous VAD recording |
+| `audio_continuous_mode` | `true` | Enables automatic RMS VAD speech chunking without manual stop |
+| `audio_vad_threshold` | `0.015` | Float32 RMS threshold for speech detection |
+| `audio_silence_seconds` | `1.0` | Post-speech silence duration before auto-emitting a chunk |
+| `whisper_model` | `"base"` | `faster-whisper` model size (`tiny`, `base`, `small`, `medium`, etc.) |
+| `whisper_device` | `"auto"` | CTranslate2 device (`"auto"`, `"cuda"`, `"cpu"`; auto-falls back to `"cpu"`) |
+| `whisper_compute_type` | `"auto"` | CTranslate2 precision (`"auto"`, `"float16"`, `"int8"`, etc.; falls back to `"int8"`) |
+| `whisper_initial_prompt` | `"This is a conversation in Indian English."` | Bias prompt passed to `faster-whisper` |
 | `ollama_enabled` | `true` | Ping Ollama on startup when `true` |
-| `ollama_base_url` | `"http://localhost:11434"` | Base URL for the local Ollama API |
-| `ollama_model` | `"llama3"` | Active Ollama model (auto-updated when changed in the UI dropdown) |
-| `ollama_system_prompt` | `"You are a helpful assistant..."` | System prompt prepended to every Ollama `/api/chat` call |
-| `ollama_ocr_prompt` | *(Structured analysis prompt)* | Prefix added ahead of OCR text before sending to Ollama |
-| `debug` | `false` | Enables appending timestamped Whisper transcripts to `transcripts.txt` |
+| `ollama_base_url` | `"http://localhost:11434"` | Base URL for local Ollama API |
+| `ollama_model` | `"llama3"` | Active Ollama model (auto-saved from dropdown) |
+| `ollama_temperature` | `0.3` | Sampling temperature sent to Ollama / OpenAI-compatible backend |
+| `max_context_chars` | `24000` | Rolling character budget (~6,000 tokens); trims oldest turns while keeping system prompt pinned |
+| `ollama_system_prompt` | `"You are a helpful assistant..."` | System prompt prepended at index `0` |
+| `ollama_ocr_prompt` | *(Structured analysis prompt)* | Prefix added ahead of OCR text |
+| `openai_base_url` | `"http://localhost:1234"` | Base URL for `"openai_compat"` (LM Studio, vLLM, Groq, OpenRouter) |
+| `openai_api_key` | `""` | Optional Bearer token for `"openai_compat"` endpoints |
+| `openai_model` | `"gpt-4o-mini"` | Active model for `"openai_compat"` |
+| `active_preset` | `"General"` | Active preset name selected in the header preset picker |
+| `presets` | `General`, `Coding`, `Meeting Notes`, `Concise` | Maps preset names to `{"system_prompt": ..., "temperature": ...}` |
+| `debug` | `false` | Enables saving `last_capture.png` on screen capture and logging transcripts to `transcripts.txt` |
 
 ---
 
@@ -256,43 +275,48 @@ On setup, `config.example.json` is copied to `config.json` (git-ignored). If `co
 
 ```text
 StealthApp/
-├── config.example.json                  # Recommended starter configuration
-├── pyproject.toml                       # Package metadata, dependencies, CLI entrypoint
+├── config.example.json                  # Starter configuration with presets and VLM/audio/OpenAI keys
+├── pyproject.toml                       # Package metadata, dependencies, dev tools, CLI entrypoint
+├── stealthapp.spec                      # PyInstaller spec for standalone builds (console=False)
 ├── setup.bat / setup.sh                 # Venv creation, editable install, config bootstrap
 ├── README.md                            # Project overview, features, rationale, and guide
 ├── DOCUMENTATION.md                     # Technical module notes
+├── tests/                               # Automated pytest unit test suite
 └── src/stealthapp/
     ├── __main__.py                      # CLI (`start`, `stop`, `status`, `--foreground`)
-    ├── app.py                           # QApplication bootstrap, faulthandler & excepthook setup
+    ├── app.py                           # Entrypoint, --transcription-worker hook, async preflight, crash hooks
     ├── core/
-    │   ├── capture_exclusion.py         # OS-level display exclusion (Win32 / macOS / X11)
-    │   ├── config.py                    # JSON config loading, defaults merge, auto-save
+    │   ├── capture_exclusion.py         # OS-level display exclusion + macOS NSWindow lookup
+    │   ├── config.py                    # JSON config loading, deep-copied defaults merge, persistence
     │   ├── logger.py                    # Stdout + midnight-rotating `logs/YYYY-MM-DD.log`
-    │   └── overlay_window.py            # Frameless HUD, WS_EX_TRANSPARENT, ALT polling, Ctrl+H
+    │   └── overlay_window.py            # Frameless HUD, pass-through/lock, WM_HOTKEY, opacity, grip, banner
     ├── audio/
-    │   └── recorder.py                  # SoundDevice input capture, VU RMS level, resampling
+    │   └── recorder.py                  # Mic + WASAPI loopback mixing, resampling, RMS VU & VAD chunker
     ├── ai/
-    │   ├── base.py                      # Abstract Qt interfaces (AIEngine, Transcriber, OCRScanner)
-    │   ├── factory.py                   # AIEngineFactory for instantiating engines from config
-    │   ├── ollama_client.py             # Streaming httpx client for Ollama `/api/chat` & `/api/tags`
-    │   ├── ocr_worker.py                # Threaded pytesseract OCR + blank-frame guard
-    │   ├── transcript.py                # Subprocess manager for isolated Whisper transcription
-    │   └── _transcription_process.py    # Isolated child worker running `faster-whisper`
+    │   ├── base.py                      # AIEngine/Transcriber/OCRScanner interfaces & context trimming
+    │   ├── factory.py                   # AIEngineFactory (`ollama`, `openai_compat`, `whisper`, `tesseract`)
+    │   ├── ollama_client.py             # Streaming httpx client for Ollama `/api/chat` (incl. VLM `images`)
+    │   ├── openai_compat_client.py      # Streaming SSE httpx client for `/v1/chat/completions`
+    │   ├── ocr_worker.py                # Threaded pytesseract OCR + blank-frame guard (`std_dev < 15`)
+    │   ├── transcript.py                # Subprocess manager (dev module or frozen `--transcription-worker`)
+    │   └── _transcription_process.py    # Isolated worker running `faster-whisper` with CPU int8 fallback
     └── widgets/
         ├── header_bar.py                # Title bar with hide (`─`) and exit (`✕`) buttons
-        ├── audio_widget.py              # VU meter, mic selector, Start/Stop Mic controls
-        ├── vision_widget.py             # Chrome, Teams, and Screen capture + OCR wiring
-        └── ollama_widget.py             # Model picker, status indicator, streaming chat bubbles
+        ├── audio_widget.py              # Source/VAD controls, mic & loopback selectors, VU meter
+        ├── vision_widget.py             # Silent PrintWindow capture, OCR/VLM toggle, Snip trigger
+        ├── snip_overlay.py              # Fullscreen crosshair drag-to-snip overlay
+        └── ollama_widget.py             # Preset & model pickers, Markdown/Pygments bubbles + Copy buttons
 ```
 
 ---
 
 ## Troubleshooting & Diagnostics
 
-- **Overlay won't take clicks**: Hold `ALT` until the bottom hint turns green (`Interactive`). On non-Windows platforms, Win32 pass-through is inactive so clicks work normally.
-- **Capture Chrome / Teams reports window not found**: Ensure a visible top-level window title contains `"google chrome"` or `"microsoft teams"` (not minimized to tray), or use **Capture Screen**.
-- **OCR errors (`TesseractNotFoundError` or blank image)**: Verify `tesseract --version` works in your terminal and inspect `last_capture.png` in the project directory to confirm the grabbed region isn't blank.
-- **Ollama status dot is red (`offline`)**: Confirm `ollama serve` is running at `ollama_base_url` (`http://localhost:11434`) and that at least one model is installed (`ollama list`).
+- **Overlay won't take clicks**: Hold `ALT` (`Option` on macOS) for temporary **Green** mode, or press `Ctrl+Shift+I` to toggle **Blue** Interactive Lock.
+- **Capture Chrome / Teams reports window not found**: Ensure a visible top-level window title contains `"google chrome"` or `"microsoft teams"` (not minimized to tray), or use **Screen** / **Snip** (`Ctrl+Shift+S`).
+- **OCR errors or blank captures**: Check the startup preflight banner (or `tesseract --version` in terminal). To inspect captured screenshots on disk, temporarily set `"debug": true` in `config.json` so `last_capture.png` is written.
+- **Ctrl+Space hotkey unavailable**: If another IME or desktop tool already reserves `Ctrl+Space`, StealthApp automatically falls back to registering `Alt+M` for push-to-talk (logged in `logs/`).
+- **AI status dot is red (`offline`) or preflight warning appears**: Verify `ollama serve` is running at `ollama_base_url` (or your OpenAI-compatible server is reachable at `openai_base_url`).
 - **Logs & crash inspection**:
   - Runtime logs: `logs/YYYY-MM-DD.log` (or run `stealthapp start --foreground`)
   - Native segfaults & unhandled exceptions: `crash.log`
@@ -303,8 +327,8 @@ StealthApp/
 ## Contributing
 
 1. Clone the repository and run `.\setup.bat` (Windows) or `./setup.sh` (macOS/Linux).
-2. Install dev tools if needed (`pip install -e ".[dev]"` for `ruff` and `pyinstaller`).
-3. Run in foreground for live log output: `python -m stealthapp start --foreground` (or `python -m stealthapp.app`).
+2. Install dev tools: `pip install -e ".[dev]"` (`pytest`, `ruff`, `pyinstaller`).
+3. Run tests and checks before opening a PR: `pytest -v tests/` and `ruff check --select F,B,E9 src tests`.
 
 ---
 
