@@ -26,11 +26,18 @@ class TranscriptionWorker(Transcriber):
         model_size: str = "base",
         initial_prompt: str = "This is a conversation in Indian English.",
         debug: bool = False,
+        device: str = "auto",
+        compute_type: str = "auto",
     ) -> None:
         super().__init__()
         self._model_size = model_size
         self._initial_prompt = initial_prompt
-        logger.info(f"TranscriptionWorker initialized with model_size={model_size} debug={debug}")
+        self._device = device
+        self._compute_type = compute_type
+        logger.info(
+            f"TranscriptionWorker initialized with model_size={model_size} "
+            f"device={device} compute_type={compute_type} debug={debug}"
+        )
         self._debug = debug
         self._proc = None
         self._reader_thread = None
@@ -47,13 +54,19 @@ class TranscriptionWorker(Transcriber):
 
     @property
     def is_active(self) -> bool:
-        locker = QMutexLocker(self.mutex)
-        return self._is_active
+        with QMutexLocker(self.mutex):
+            return self._is_active
 
     @is_active.setter
     def is_active(self, value: bool):
-        locker = QMutexLocker(self.mutex)
-        self._is_active = value
+        with QMutexLocker(self.mutex):
+            self._is_active = value
+
+    @staticmethod
+    def _build_worker_command() -> list[str]:
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--transcription-worker"]
+        return [sys.executable, "-m", "stealthapp.ai._transcription_process"]
 
     @pyqtSlot()
     def load_model(self) -> None:
@@ -63,21 +76,27 @@ class TranscriptionWorker(Transcriber):
         self._loading = True
         self._load_start_time = time.time()
 
-        script = os.path.join(os.path.dirname(__file__), "_transcription_process.py")
-        if not os.path.exists(script):
-            self.model_loaded.emit(False, f"worker script not found: {script}")
-            return
-
         try:
             import subprocess
 
-            self._proc = subprocess.Popen(
-                [sys.executable, script],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
+            cmd = self._build_worker_command()
+            popen_kwargs: dict = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+            }
+            if not getattr(sys, "frozen", False):
+                env = os.environ.copy()
+                src_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+                existing_pp = env.get("PYTHONPATH", "")
+                if src_root not in existing_pp.split(os.pathsep):
+                    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+                popen_kwargs["env"] = env
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
 
             def reader():
                 try:
@@ -112,6 +131,8 @@ class TranscriptionWorker(Transcriber):
                                     self._write_transcript_to_file(text)
                                 except Exception as e:
                                     logger.error(f"write file error: {e}")
+                        if "warning" in obj:
+                            logger.warning(f"[Transcription] {obj['warning']}")
                         if "error" in obj:
                             self._loading = False
                             self._ready = False
@@ -152,6 +173,8 @@ class TranscriptionWorker(Transcriber):
                     "cmd": "load",
                     "model": self._model_size,
                     "initial_prompt": self._initial_prompt,
+                    "device": self._device,
+                    "compute_type": self._compute_type,
                 }) + "\n"
                 self._proc.stdin.write(load_cmd)
                 self._proc.stdin.flush()

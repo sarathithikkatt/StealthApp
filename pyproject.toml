@@ -20,11 +20,14 @@ dependencies = [
     "typing-extensions>=4.0.0",
     "pytesseract>=0.3.10",
     "pillow>=10.2.0",
+    "markdown>=3.5",
+    "Pygments>=2.17",
+    "PyAudioWPatch; sys_platform == 'win32'",
     "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
-dev = ["ruff", "pyinstaller"]
+dev = ["ruff", "pyinstaller", "pytest"]
 
 [project.urls]
 Homepage = "https://github.com/sarathithikkatt/StealthApp"
