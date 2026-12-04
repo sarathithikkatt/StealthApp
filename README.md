@@ -241,6 +241,7 @@ On setup, `config.example.json` is copied to `config.json` (git-ignored). Missin
 | `ocr_engine` | `"tesseract"` | OCR backend identifier |
 | `vision_mode` | `"ocr"` | Vision pipeline mode (`"ocr"` or `"vlm"`) |
 | `ollama_vision_model` | `"llama3.2-vision"` | Model used when `vision_mode` is `"vlm"` |
+| `ollama_vlm_prompt` | `"Analyze this screenshot and answer..."` | Default prompt sent alongside images in `"vlm"` mode |
 | `audio_enabled` | `false` | Auto-loads Whisper and starts recording on launch when `true` |
 | `audio_source_mode` | `"mic"` | Audio source (`"mic"`, `"system"`, or `"both"`) |
 | `audio_device_index` | `null` | `sounddevice` mic input index (`null` selects default) |
@@ -282,6 +283,14 @@ StealthApp/
 ├── README.md                            # Project overview, features, rationale, and guide
 ├── DOCUMENTATION.md                     # Technical module notes
 ├── tests/                               # Automated pytest unit test suite
+│   ├── conftest.py                      # Shared offscreen QApplication fixture
+│   ├── test_ai_clients.py               # Context budget trimming & OpenAI SSE parsing
+│   ├── test_audio_and_vision.py         # Stream mixing, VAD chunking, privacy guard, frozen worker cmd
+│   ├── test_config.py                   # Default merging, auto-generation, persistence
+│   ├── test_factory.py                  # AIEngineFactory instantiation & fallback handling
+│   ├── test_ocr_worker.py               # Blank-frame rejection (std_dev < 15) & OCR signals
+│   ├── test_overlay_and_preflight.py    # Interactive lock, opacity, panic clear, preflight checks
+│   └── test_transcription_protocol.py   # Subprocess JSON-lines protocol & GPU-to-CPU fallback
 └── src/stealthapp/
     ├── __main__.py                      # CLI (`start`, `stop`, `status`, `--foreground`)
     ├── app.py                           # Entrypoint, --transcription-worker hook, async preflight, crash hooks
