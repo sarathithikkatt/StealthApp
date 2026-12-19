@@ -1,5 +1,7 @@
 # StealthApp (StealthAssistant)
 
+**Version `0.1.6`** · [Setup Guide](SETUP.md) · [Technical Docs](DOCUMENTATION.md) · [Configuration](#configuration-configjson) · [Controls](#controls--usage)
+
 **StealthApp** is a transparent, always-on-top, screen-capture-excluded desktop AI assistant built with PyQt6. It combines **silent window & region capture** (Tesseract OCR or Vision LLMs), **local microphone + WASAPI system audio transcription** (`faster-whisper` with optional GPU acceleration and VAD auto-chunking), and **streaming Markdown LLM chat** ([Ollama](https://ollama.com/) or any OpenAI-compatible server) inside a discreet HUD overlay that remains invisible to screen-sharing and recording software.
 
 <p align="center">
@@ -16,7 +18,7 @@ Standard AI assistants and browser chats steal window focus, clutter your taskba
 1. **Stays invisible to capture tools** (OBS, Discord, Zoom, Microsoft Teams, screen recorders) via OS-level display affinity APIs.
 2. **Stays out of your way** with zero-flicker pass-through mode, hold-`ALT` (or `Option` on macOS) interactivity, a persistent interactive lock toggle (`Ctrl+Shift+I`), on-the-fly opacity (`Ctrl+Wheel`), and corner resizing.
 3. **Sees and hears silently on demand** via Win32 `PrintWindow` background capture, fullscreen region snipping (`Ctrl+Shift+S`), OCR or multimodal VLM routing, and mixed microphone + WASAPI system loopback transcription.
-4. **Runs locally or against OpenAI-compatible APIs** with persona presets, context-budget trimming, syntax-highlighted Markdown bubbles with one-click copy, and an instant panic clear hotkey (`Ctrl+Shift+X`).
+4. **Runs locally or against OpenAI-compatible APIs** with persona presets, rolling API context-budget trimming, bounded UI chat history (`max_chat_messages`), syntax-highlighted Markdown bubbles with one-click copy, and an instant panic clear hotkey (`Ctrl+Shift+X`).
 
 ### How Everything Connects
 
@@ -50,7 +52,7 @@ flowchart LR
 ### 1. OS-Level Screen-Capture Exclusion
 - **What it does** (`src/stealthapp/core/capture_exclusion.py`):
   - **Windows**: Calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` (`0x00000011`).
-  - **macOS**: Resolves the `NSWindow` from `widget.winId()` via `get_macos_nswindow()` (`objc.objc_object`) and sets `NSWindow.sharingType = NSWindowSharingNone`.
+  - **macOS**: Resolves the `NSWindow` from `widget.winId()` via `get_macos_nswindow()` (`objc.objc_object`, with `NSApp.windows()` fallback) and sets `NSWindowSharingNone`.
   - **Linux**: Sets `_NET_WM_BYPASS_COMPOSITOR` on X11 (best-effort via `python-xlib`) and logs KWin window-rule instructions for KDE/Wayland users.
 - **Why it is there**: Screen-sharing apps capture the desktop compositor frame. Setting display affinity at the window-manager level ensures only your physical display shows the overlay.
 
@@ -60,7 +62,7 @@ flowchart LR
   - **Windows pass-through**: Toggles `WS_EX_LAYERED | WS_EX_TRANSPARENT` via `SetWindowLongPtrW` and polls `VK_MENU` (`ALT`) every `50 ms` via `GetAsyncKeyState`.
   - **macOS pass-through**: Toggles `ns_window.setIgnoresMouseEvents_(enabled)` and listens for `Option` (`NSEventModifierFlagOption`) via `NSEvent` `NSEventMaskFlagsChanged` global/local monitors.
   - **Interactive Lock (`Ctrl+Shift+I`)**: Flips `_interactive_locked` so the overlay stays clickable without holding `ALT`. The bottom hint bar distinguishes **Gray** (Pass-Through), **Green** (Hold-ALT), and **Blue** (Interactive Locked).
-  - **Global Win32 hotkeys (`WM_HOTKEY` thread)**: `Ctrl+H` (hide/show), `Ctrl+Shift+I` (interactive lock), `Ctrl+Shift+S` (region snip), `Ctrl+Space` with `Alt+M` fallback (push-to-talk), and `Ctrl+Shift+X` (panic clear).
+  - **Global Win32 hotkeys (`WM_HOTKEY` thread, `QShortcut` on non-Windows)**: `Ctrl+H` (hide/show), `Ctrl+Shift+I` (interactive lock), `Ctrl+Shift+S` (region snip), `Ctrl+Space` with `Alt+M` fallback (push-to-talk), and `Ctrl+Shift+X` (panic clear).
   - **On-the-fly opacity & resize**: `Ctrl + Scroll Wheel` adjusts opacity between `0.30` and `1.0` in `0.05` increments; a bottom-right `QSizeGrip` resizes the overlay and `Ctrl + Drag` repositions it. Geometry and opacity changes are debounce-saved (`500 ms`) to `config.json`.
 - **Why it is there**: Win32/Cocoa input-transparency toggles avoid Qt window re-show flicker, global hotkeys work even when another fullscreen app owns focus, and persistent lock/opacity/resize let you tune readability without editing config files.
 
@@ -77,16 +79,16 @@ flowchart LR
   - **Audio source modes (`Mic`, `System`, `Both`)**:
     - `"mic"`: Captures from the selected microphone via `sounddevice`.
     - `"system"`: Captures desktop/meeting audio on Windows via `PyAudioWPatch` WASAPI loopback (`get_default_wasapi_loopback()` and `get_loopback_device_info_generator()`).
-    - `"both"`: Opens microphone and WASAPI loopback streams simultaneously, aligns and resamples both to `16 kHz`, and mixes with `np.clip((mic_f32 + sys_f32) * 0.5, -1.0, 1.0)`.
-  - **VAD auto-chunking & Push-to-Talk**: When **VAD** (`audio_continuous_mode`) is enabled, monitors frame RMS (`audio_vad_threshold`) and automatically emits `chunk_ready` after speech followed by `~1.0 s` of silence (`audio_silence_seconds`) or `audio_chunk_seconds` elapsed—no manual stop click needed. Global `Ctrl+Space` (or `Alt+M`) toggles recording anytime.
-  - **Isolated Whisper with GPU fallback**: Sends `whisper_device` (`"auto"`) and `whisper_compute_type` (`"auto"`) to `_transcription_process.py`. Wraps `WhisperModel` loading (and first-inference execution) in a `try/except` fallback to `device="cpu", compute_type="int8"` with a warning log if CUDA/cuDNN is unavailable.
+    - `"both"`: Opens microphone and WASAPI loopback streams simultaneously, aligns and resamples both to `16 kHz` (`scipy.signal.resample` with linear interpolation fallback), and mixes with `np.clip((mic_f32 + sys_f32) * 0.5, -1.0, 1.0)`.
+  - **VAD auto-chunking & Push-to-Talk**: When **VAD** (`audio_continuous_mode`) is enabled, monitors frame RMS (`audio_vad_threshold`) with 3-frame pre-roll and automatically emits `chunk_ready` after speech followed by `~1.0 s` of silence (`audio_silence_seconds`) or `audio_chunk_seconds` elapsed—no manual stop click needed. Global `Ctrl+Space` (or `Alt+M`) toggles recording anytime.
+  - **Isolated Whisper with GPU fallback**: Sends `whisper_device` (`"auto"`) and `whisper_compute_type` (`"auto"`) to `_transcription_process.py`. Wraps `WhisperModel` loading (and lazy first-inference execution) in a `try/except` fallback to `device="cpu", compute_type="int8"` with a warning log if CUDA/cuDNN is unavailable.
 - **Why it is there**: Capturing both mic and system audio unlocks live meeting/interview transcription, VAD eliminates manual clicking during long calls, and subprocess isolation + GPU fallback prevent native CTranslate2/CUDA errors from crashing the overlay.
 
 ### 5. Streaming Markdown Chat, Presets, Context Budget, OpenAI-Compat & Panic
 - **What it does** (`src/stealthapp/widgets/ollama_widget.py`, `src/stealthapp/ai/ollama_client.py`, `src/stealthapp/ai/openai_compat_client.py`, `src/stealthapp/ai/base.py`, `src/stealthapp/ai/factory.py`):
   - **Markdown & Copy buttons**: Renders assistant responses in auto-sizing `QTextBrowser` bubbles using `markdown` + `Pygments` (`monokai` inline highlighting, with `QTextDocument.setMarkdown()` fallback), throttled every `~150 ms` during streaming and finalized on completion. Every assistant bubble includes a top-right **Copy** button (raw Markdown) and **Copy Code** button (extracted fenced code blocks when present).
-  - **Prompt & Persona Presets**: Header preset dropdown (`General`, `Coding`, `Meeting Notes`, `Concise`) swaps `ollama_system_prompt` and `ollama_temperature` and clears prior history.
-  - **Context Window Management**: `trim_messages_to_budget()` enforces `max_context_chars` (`24000` chars / ~6,000 tokens default), keeping the system prompt pinned at index `0` and dropping oldest user/assistant pairs from the front.
+  - **Prompt & Persona Presets + Model Picker**: Header preset dropdown (`General`, `Coding`, `Meeting Notes`, `Concise`) swaps `ollama_system_prompt` and `ollama_temperature` and clears prior history; async model picker fetches `/api/tags` or `/v1/models` and matches descriptions by exact name or base tag.
+  - **Context & UI Window Management**: `trim_messages_to_budget()` enforces `max_context_chars` (`24000` chars / ~6,000 tokens default) on API payloads while keeping the system prompt pinned at index `0`; `max_chat_messages` (`60` default) caps displayed UI bubbles by trimming the oldest turns.
   - **OpenAI-Compatible Backend**: Set `"ai_engine": "openai_compat"` in `config.json` to stream SSE from `{openai_base_url}/v1/chat/completions` (LM Studio, vLLM, Groq, OpenRouter, etc.) with optional Bearer `openai_api_key` and `/v1/models` discovery.
   - **Panic / Quick-Clear (`Ctrl+Shift+X`)**: Immediately hides the overlay and snip window, cancels any active `httpx` stream, stops active recording, and clears chat history.
 
@@ -94,7 +96,7 @@ flowchart LR
 - **What it does** (`src/stealthapp/app.py`, `stealthapp.spec`, `tests/`):
   - **Startup Preflight**: Runs `shutil.which("tesseract")` and an async `GET /api/tags` (or `/v1/models` for `openai_compat`) check on launch and displays a non-blocking dismissible banner in `OverlayWindow` if a dependency is missing or unreachable.
   - **Standalone Packaging (`stealthapp.spec`)**: Bundles `faster_whisper`, `ctranslate2`, and `config.example.json` with `console=False`, intercepts `--transcription-worker` at the top of `app.py` before `QApplication` initialization, and strips PyQt6's older MSVC runtime DLLs so `ctranslate2` executes cleanly when frozen.
-  - **Automated Tests (`tests/`)**: `pytest` coverage for `Config`, `AIEngineFactory`, `OCRWorker` blank-frame rejection, `_transcription_process` JSON-lines protocol, audio mixing/VAD, context trimming, SSE parsing, `OverlayWindow` states, and preflight checks.
+  - **Automated Tests (`tests/`)**: Comprehensive `pytest` coverage across CLI lifecycle, core utilities, `Config`, `AIEngineFactory`, `OCRWorker`, `_transcription_process` JSON-lines protocol, audio mixing/VAD, `PrintWindow`/VLM guards, context trimming, SSE parsing, `OverlayWindow` states, UI widgets, and preflight checks.
 
 ---
 
@@ -132,15 +134,14 @@ flowchart LR
 
 ---
 
-## Installation
+## Quick Setup
+
+> See **[SETUP.md](SETUP.md)** for full step-by-step installation, OS permissions, backend configuration profiles, standalone `.exe` packaging, and troubleshooting.
 
 ### 1. Prerequisites
-- **Python 3.11+** added to your `PATH`
-- **Tesseract OCR** (required for OCR mode):
-  - **Windows**: [UB Mannheim Installer](https://github.com/UB-Mannheim/tesseract/wiki) or `choco install tesseract`
-  - **macOS**: `brew install tesseract`
-  - **Linux**: `sudo apt install tesseract-ocr`
-- **Ollama** (or an OpenAI-compatible server like LM Studio / vLLM):
+- **Python 3.11+** on your `PATH`
+- **Tesseract OCR** *(for OCR mode)*: [UB Mannheim Windows Installer](https://github.com/UB-Mannheim/tesseract/wiki) / `choco install tesseract` (Windows), `brew install tesseract` (macOS), or `sudo apt install tesseract-ocr` (Linux)
+- **Ollama** *(or any OpenAI-compatible server)*:
   ```bash
   ollama serve
   ollama pull llama3
@@ -148,15 +149,13 @@ flowchart LR
   ollama pull llama3.2-vision
   ```
 
-### 2. Setup
-
-Clone the repository and run the setup script for your OS (creates `.venv`, installs `stealthapp` in editable mode, and copies `config.example.json` to `config.json` if missing):
+### 2. Install
 
 #### Windows (PowerShell)
 ```powershell
 git clone https://github.com/sarathithikkatt/StealthApp.git
 cd StealthApp
-.\setup.bat
+.\setup.bat            # or .\setup.bat --dev for pytest, ruff, pyinstaller
 ```
 
 #### macOS / Linux (Bash)
@@ -164,16 +163,15 @@ cd StealthApp
 git clone https://github.com/sarathithikkatt/StealthApp.git
 cd StealthApp
 chmod +x setup.sh
-./setup.sh
+./setup.sh             # or ./setup.sh --dev for pytest, ruff, pyinstaller
 ```
 
-#### Manual Installation
+#### Manual Install
 ```bash
 python -m venv .venv
-# Activate .venv, then:
-pip install -e .
-# Optional dev tools (pytest, ruff, pyinstaller):
-pip install -e ".[dev]"
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS / Linux:      source .venv/bin/activate
+pip install -e .       # or pip install -e ".[dev]"
 cp config.example.json config.json
 ```
 
@@ -181,28 +179,17 @@ cp config.example.json config.json
 
 ## Running & Building
 
-First activate the virtual environment (`.venv\Scripts\Activate.ps1` on Windows, `source .venv/bin/activate` on macOS/Linux).
-
-### CLI Management
+First activate `.venv` (`.venv\Scripts\Activate.ps1` on Windows, `source .venv/bin/activate` on macOS/Linux):
 
 ```bash
-# Start detached in the background (uses pythonw.exe on Windows, detached session on macOS/Linux)
+# Start detached in the background (pythonw.exe on Windows, detached session on macOS/Linux)
 stealthapp start
-# or: python -m stealthapp start
-
 # Start in the foreground with live console logs
 stealthapp start --foreground
-
-# Check whether the background process is running
+# Check background status or stop
 stealthapp status
-
-# Stop the background process
 stealthapp stop
-```
-
-### Direct Launch (All Platforms / Debugging)
-
-```bash
+# Or run the GUI module directly
 python -m stealthapp.app
 ```
 
@@ -277,10 +264,11 @@ On setup, `config.example.json` is copied to `config.json` (git-ignored). Missin
 ```text
 StealthApp/
 ├── config.example.json                  # Starter configuration with presets and VLM/audio/OpenAI keys
-├── pyproject.toml                       # Package metadata, dependencies, dev tools, CLI entrypoint
+├── pyproject.toml                       # Package metadata (v0.1.6), dependencies, dev tools, CLI entrypoint
 ├── stealthapp.spec                      # PyInstaller spec for standalone builds (console=False)
-├── setup.bat / setup.sh                 # Venv creation, editable install, config bootstrap
-├── README.md                            # Project overview, features, rationale, and guide
+├── setup.bat / setup.sh                 # Venv creation, editable install (--dev optional), config & PATH checks
+├── README.md                            # Project overview, features, rationale, and quickstart
+├── SETUP.md                             # Step-by-step installation, configuration, build, and verification guide
 ├── DOCUMENTATION.md                     # Technical module notes
 ├── tests/                               # Automated pytest unit test suite
 │   ├── conftest.py                      # Shared offscreen QApplication fixture
@@ -288,13 +276,14 @@ StealthApp/
 │   ├── test_audio_and_vision.py         # Stream mixing, VAD, AudioRecorder, PrintWindow, privacy & VLM
 │   ├── test_cli.py                      # Cross-platform CLI (start/stop/status) & PID handling
 │   ├── test_config.py                   # Default merging, auto-generation, non-dict & UTF-8 persistence
-│   ├── test_core_utils.py               # Logger setup & OS capture exclusion (Win/macOS/Linux)
+│   ├── test_core_utils.py               # Version sync, logger setup & OS capture exclusion
 │   ├── test_factory.py                  # AIEngineFactory instantiation & fallback handling
 │   ├── test_ocr_worker.py               # Blank-frame rejection (std_dev < 15) & OCR signals
 │   ├── test_overlay_and_preflight.py    # Interactive lock, opacity, panic clear, preflight checks
 │   ├── test_transcription_protocol.py   # Subprocess JSON-lines protocol, validation & GPU fallback
 │   └── test_widgets_ui.py               # HeaderBar, SnipOverlay, AudioWidget & OllamaWidget UI tests
 └── src/stealthapp/
+    ├── __init__.py                      # Package version (__version__ = "0.1.6")
     ├── __main__.py                      # CLI (`start`, `stop`, `status`, `--foreground`)
     ├── app.py                           # Entrypoint, --transcription-worker hook, async preflight, crash hooks
     ├── core/
@@ -338,9 +327,8 @@ StealthApp/
 
 ## Contributing
 
-1. Clone the repository and run `.\setup.bat` (Windows) or `./setup.sh` (macOS/Linux).
-2. Install dev tools: `pip install -e ".[dev]"` (`pytest`, `ruff`, `pyinstaller`).
-3. Run tests and checks before opening a PR: `pytest -v tests/` and `ruff check --select F,B,E9 src tests`.
+1. Clone the repository and run `.\setup.bat --dev` (Windows) or `./setup.sh --dev` (macOS/Linux) — see [SETUP.md](SETUP.md).
+2. Run tests and checks before opening a PR: `pytest -v tests/` and `ruff check --select F,B,E9 src tests`.
 
 ---
 
