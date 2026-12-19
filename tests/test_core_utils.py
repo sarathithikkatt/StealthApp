@@ -1,11 +1,20 @@
 """Validation tests for core logger and OS capture_exclusion modules."""
 
 import logging
+from pathlib import Path
 import sys
+import tomllib
 from types import SimpleNamespace
 
+import stealthapp
 from stealthapp.core import capture_exclusion
 from stealthapp.core import logger as logger_mod
+
+
+def test_package_version_matches_pyproject():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    assert stealthapp.__version__ == data["project"]["version"]
 
 
 def test_get_logger_creates_logs_dir_and_prevents_duplicate_handlers(tmp_path, monkeypatch):
