@@ -12,7 +12,7 @@ def test_missing_file_is_generated_with_defaults(tmp_path):
     assert cfg_path.exists()
 
     saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-    for key in ("opacity", "ollama_model", "vision_mode", "whisper_device", "presets"):
+    for key in ("opacity", "ollama_model", "vision_mode", "whisper_model", "whisper_device", "presets"):
         assert cfg.get(key) == DEFAULTS[key]
         assert saved[key] == DEFAULTS[key]
 
@@ -47,3 +47,56 @@ def test_corrupt_json_falls_back_to_defaults(tmp_path):
     cfg = Config(str(cfg_path))
     assert cfg.get("opacity") == DEFAULTS["opacity"]
     assert cfg.get("ai_engine") == "ollama"
+
+
+def test_non_dict_json_falls_back_to_defaults(tmp_path):
+    for raw in ("[]", "null", '"just a string"', "42"):
+        cfg_path = tmp_path / "nondict.json"
+        cfg_path.write_text(raw, encoding="utf-8")
+        cfg = Config(str(cfg_path))
+        assert cfg.get("opacity") == DEFAULTS["opacity"]
+        assert cfg.get("whisper_model") == "base"
+
+
+def test_deepcopy_isolates_nested_defaults_across_instances(tmp_path):
+    cfg1 = Config(str(tmp_path / "c1.json"))
+    cfg2 = Config(str(tmp_path / "c2.json"))
+
+    presets1 = cfg1.get("presets")
+    presets1["General"]["temperature"] = 0.99
+
+    assert DEFAULTS["presets"]["General"]["temperature"] == 0.3
+    assert cfg2.get("presets")["General"]["temperature"] == 0.3
+
+
+def test_get_preserves_explicit_null_and_falsy_values(tmp_path):
+    cfg_path = tmp_path / "falsy.json"
+    cfg_path.write_text(
+        json.dumps({
+            "audio_device_index": None,
+            "audio_enabled": False,
+            "overlay_x": 0,
+            "openai_api_key": "",
+        }),
+        encoding="utf-8",
+    )
+    cfg = Config(str(cfg_path))
+    assert cfg.get("audio_device_index", 5) is None
+    assert cfg.get("audio_enabled", True) is False
+    assert cfg.get("overlay_x", 20) == 0
+    assert cfg.get("openai_api_key", "fallback") == ""
+    assert cfg.get("nonexistent_key", "custom_fallback") == "custom_fallback"
+
+
+def test_utf8_persistence_and_default_presets_integrity(tmp_path):
+    cfg_path = tmp_path / "utf8.json"
+    cfg = Config(str(cfg_path))
+    prompt = "Respond concisely — edge cases & O(n log n) complexity ✓"
+    cfg.set("ollama_system_prompt", prompt)
+
+    reloaded = Config(str(cfg_path))
+    assert reloaded.get("ollama_system_prompt") == prompt
+    for name, preset in DEFAULTS["presets"].items():
+        assert isinstance(name, str) and name
+        assert isinstance(preset.get("system_prompt"), str) and preset["system_prompt"]
+        assert isinstance(preset.get("temperature"), (int, float))

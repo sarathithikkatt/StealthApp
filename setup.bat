@@ -6,10 +6,14 @@ echo.
 
 REM Find python
 where python3.13 >nul 2>&1 && set PY=python3.13 || (
-    where python3 >nul 2>&1 && set PY=python3 || (
-        where python >nul 2>&1 && set PY=python || (
-            echo [ERROR] Python not found. Install Python 3.11+ from https://python.org
-            pause & exit /b 1
+    where python3.12 >nul 2>&1 && set PY=python3.12 || (
+        where python3.11 >nul 2>&1 && set PY=python3.11 || (
+            where python3 >nul 2>&1 && set PY=python3 || (
+                where python >nul 2>&1 && set PY=python || (
+                    echo [ERROR] Python not found. Install Python 3.11+ from https://python.org
+                    pause & exit /b 1
+                )
+            )
         )
     )
 )
@@ -48,6 +52,7 @@ echo.
 echo ============================================
 echo  Setup complete!
 echo  Run:  .venv\Scripts\activate
-echo        stealthapp
+echo        stealthapp start
+echo        (or: stealthapp start --foreground)
 echo ============================================
 pause

@@ -8,3 +8,5 @@ config.json
 last_capture.png
 transcripts.txt
 logs/
+build/
+dist/

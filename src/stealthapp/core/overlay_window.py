@@ -390,8 +390,11 @@ class OverlayWindow(QMainWindow):
                     pass
                 return event
 
+            def _handle_global_flags(event):
+                _handle_flags(event)
+
             global_mon = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
-                NSEventMaskFlagsChanged, lambda ev: _handle_flags(ev)
+                NSEventMaskFlagsChanged, _handle_global_flags
             )
             local_mon = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
                 NSEventMaskFlagsChanged, _handle_flags

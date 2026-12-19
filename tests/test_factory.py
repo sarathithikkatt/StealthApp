@@ -52,3 +52,37 @@ def test_factory_handles_invalid_engine_keys_gracefully(tmp_path):
     assert isinstance(AIEngineFactory.create_ai_engine(cfg), OllamaClient)
     assert isinstance(AIEngineFactory.create_transcriber(cfg), TranscriptionWorker)
     assert isinstance(AIEngineFactory.create_ocr_scanner(cfg), OCRWorker)
+
+
+def test_factory_normalizes_case_and_none_engine_keys(tmp_path):
+    cfg = Config(str(tmp_path / "cfg.json"))
+
+    cfg.set("ai_engine", "OpenAI_Compat")
+    assert isinstance(AIEngineFactory.create_ai_engine(cfg), OpenAICompatClient)
+
+    cfg.set("ai_engine", "OLLAMA")
+    assert isinstance(AIEngineFactory.create_ai_engine(cfg), OllamaClient)
+
+    cfg.set_many({"ai_engine": None, "transcriber_engine": "", "ocr_engine": None})
+    assert isinstance(AIEngineFactory.create_ai_engine(cfg), OllamaClient)
+    assert isinstance(AIEngineFactory.create_transcriber(cfg), TranscriptionWorker)
+    assert isinstance(AIEngineFactory.create_ocr_scanner(cfg), OCRWorker)
+
+
+def test_factory_forwards_whisper_parameters(tmp_path):
+    cfg = Config(str(tmp_path / "cfg.json"))
+    cfg.set_many({
+        "transcriber_engine": "WHISPER",
+        "whisper_model": "small",
+        "whisper_initial_prompt": "Custom prompt",
+        "debug": True,
+        "whisper_device": "cuda",
+        "whisper_compute_type": "float16",
+    })
+    transcriber = AIEngineFactory.create_transcriber(cfg)
+    assert isinstance(transcriber, TranscriptionWorker)
+    assert transcriber._model_size == "small"
+    assert transcriber._initial_prompt == "Custom prompt"
+    assert transcriber._debug is True
+    assert transcriber._device == "cuda"
+    assert transcriber._compute_type == "float16"

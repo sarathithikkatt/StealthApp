@@ -299,12 +299,11 @@ class AudioWidget(QWidget):
 
     def _on_model_loaded(self, success: bool, msg: str):
         logger.info(f"model_loaded: success={success} msg={msg}")
-        self._btn.setEnabled(True)
         if not success:
+            self._stop_recording()
             self._info.setText(f"Model load failed: {msg}")
-            self._btn.setText("Start Mic")
-            self._pending_start = False
             return
+        self._btn.setEnabled(True)
         # If user attempted to start recording before load completed, start now
         if getattr(self, "_pending_start", False):
             self._start_recording()
@@ -323,9 +322,8 @@ class AudioWidget(QWidget):
 
     @pyqtSlot(str)
     def _on_error(self, msg: str):
-        self._info.setText(f"⚠ {msg}")
         self._stop_recording()
-        self._device_dropdown.setEnabled(True)
+        self._info.setText(f"⚠ {msg}")
 
     @pyqtSlot(str)
     def _on_text_received(self, text):

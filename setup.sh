@@ -31,4 +31,5 @@ fi
 
 echo ""
 echo "Setup complete!"
-echo "Run:  source .venv/bin/activate && stealthapp"
+echo "Run:  source .venv/bin/activate && stealthapp start"
+echo "      (or: stealthapp start --foreground)"

@@ -1,115 +1,103 @@
-# StealthApp Documentation
+# StealthApp Technical Documentation
 
 ## Overview
 
-StealthAssistant is a transparent, always-on-top assistant built to help you when you're in a pinch. It operates discreetly and is designed to remain invisible to screen capture tools, making it ideal for real-time support without disruption.
+**StealthApp** (**StealthAssistant**) is a transparent, always-on-top, screen-capture-excluded desktop AI overlay built with PyQt6. It combines silent window/region capture (Tesseract OCR or Vision LLMs), local microphone + Windows WASAPI system loopback transcription (`faster-whisper`), and streaming Markdown LLM chat (Ollama or OpenAI-compatible endpoints).
+
+---
 
 ## Architecture
 
-The application is built using PyQt6 and follows a modular architecture:
+The codebase under `src/stealthapp/` is organized into four layers:
 
-- **Core modules**: Handle window management, configuration, and system integration (capture exclusion).
-- **AI modules**: Provide audio transcription, OCR text extraction, and Ollama chat functionality.
-- **Audio & Vision modules**: Handle microphone recording, window capture processing, and audio/visual pipelines.
-- **Widget modules**: UI components exposing the underlying feature logic.
+- **Entry & CLI (`__main__.py`, `app.py`)**: Background/foreground process management, frozen `--transcription-worker` routing, crash logging (`faulthandler`), and async startup preflight checks.
+- **Core (`core/`)**: JSON configuration management, rotating file + stdout logging, OS capture exclusion, and the frameless pass-through `OverlayWindow` with global hotkeys.
+- **Audio & AI (`audio/`, `ai/`)**: Mic + WASAPI loopback mixing and RMS VAD chunking, abstract interfaces & factory, streaming Ollama and OpenAI-compatible SSE clients, OCR worker, and isolated `faster-whisper` subprocess protocol.
+- **Widgets (`widgets/`)**: `HeaderBar`, `AudioWidget`, `VisionWidget`, `SnipOverlay`, and `OllamaWidget` connected via typed Qt signals/slots (`str`, `bytes`, `(bytes, int)`).
+
+---
+
+## Entrypoint & CLI
+
+### `src/stealthapp/__main__.py`
+- Implements the `stealthapp` console script (`start [--foreground]`, `stop`, `status`).
+- Tracks the running PID in `~/.stealthapp/stealthapp.pid`.
+- **Windows**: Launches detached via `pythonw.exe` (`DETACHED_PROCESS | CREATE_NO_WINDOW`) unless `--foreground` is passed; `stop` terminates via `taskkill /F /PID`.
+- **macOS / Linux**: Launches detached via `start_new_session=True` unless `--foreground` is passed; `stop` sends `SIGTERM` via `os.kill()`.
+
+### `src/stealthapp/app.py`
+- Intercepts `--transcription-worker` at module import time (before importing PyQt6) so frozen PyInstaller builds can spawn themselves as the isolated Whisper subprocess.
+- Sets the working directory from `STEALTHAPP_DIR` (or `os.getcwd()`), copies bundled `config.example.json` to `config.json` when frozen and missing, enables `faulthandler` to `crash.log`, and installs `sys.excepthook` / `threading.excepthook`.
+- Runs `_PreflightRunner` (`check_preflight_issues()` / `_check_ai_reachable()`) in a background daemon thread to check `shutil.which("tesseract")` and `GET /api/tags` (or `/v1/models` for `openai_compat`), displaying a dismissible warning banner in `OverlayWindow` if anything is missing or unreachable.
 
 ---
 
 ## Core Modules
 
-### `stealthapp/__main__.py`
-**Command Line Interface**
-- Implements `start`, `stop`, and `status` commands.
-- **`start`**: On Windows, it tries to use `pythonw.exe` for background execution unless `--foreground` is specified. It writes a PID file to `~/.stealthapp/stealthapp.pid`.
-- **`stop`**: Kills the process using the PID from the PID file.
-- **`status`**: Checks if the PID is alive.
+### `src/stealthapp/core/config.py`
+- Manages `Config`, `DEFAULTS`, `DEFAULT_PRESETS`, and `PROMPTS`.
+- Deep-copies `DEFAULTS` per instance, merges keys from `config.json` (ignoring invalid JSON or non-object JSON with a log warning), creates `config.json` if missing, and provides `get()`, `set()`, and `set_many()`.
 
-### `stealthapp/app.py`
-**Main application bootstrap module**
-- **`run()`** - Application entry point that initializes Qt, loads config, sets up crash handling, and starts the main window.
-- **Fault handler** - Enables native crash logging to `crash.log` for debugging segmentation faults.
+### `src/stealthapp/core/logger.py`
+- `get_logger(name)` configures the root logger once with a stdout `StreamHandler` and a midnight-rotating `TimedRotatingFileHandler` writing `logs/YYYY-MM-DD.log` (`backupCount=30`, UTF-8).
 
-### `stealthapp/core/config.py`
-**Configuration management**
-- Loads config from `config.json`, merges with `DEFAULTS`, and saves changes intelligently.
-- Manages feature switches like `audio_enabled`, `ollama_enabled`, positional states (`overlay_x`), and hardware target settings.
+### `src/stealthapp/core/capture_exclusion.py`
+- `apply(hwnd)` applies OS-level screen-capture exclusion:
+  - **Windows**: `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` (`0x00000011`).
+  - **macOS**: Resolves the `NSWindow` via `get_macos_nswindow(win_id)` (`objc.objc_object` + `.window()`, with `NSApp.windows()` fallback) and sets `setSharingType_(0)` (`NSWindowSharingNone`).
+  - **Linux**: Best-effort X11 `_NET_WM_BYPASS_COMPOSITOR` property via `python-xlib`, logging KWin window-rule instructions on Wayland.
 
-### `stealthapp/core/overlay_window.py`
-**Main transparent overlay window implementation**
-- Constructs the UI stacking different widgets (`HeaderBar`, `AudioWidget`, `VisionWidget`, `OllamaWidget`).
-- Uses `WS_EX_LAYERED | WS_EX_TRANSPARENT` Win32 API to achieve zero-flicker pass-through mode, with an ALT hotkey to toggle interactivity.
-
-### `stealthapp/core/capture_exclusion.py`
-**OS-level screen capture exclusion**
-- Uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on Windows, making the app invisible to OBS/Discord stream shares.
-- Uses `NSWindowSharingNone` on macOS.
+### `src/stealthapp/core/overlay_window.py`
+- `OverlayWindow(QMainWindow)`: Frameless, always-on-top, translucent `Tool` window.
+- **Click-through & Interactive Lock**:
+  - Windows toggles `WS_EX_LAYERED | WS_EX_TRANSPARENT` via `SetWindowLongPtrW` and polls `VK_MENU` (`ALT`) every `50 ms`.
+  - macOS toggles `ns_window.setIgnoresMouseEvents_()` and attaches global/local `NSEvent` monitors for `NSEventMaskFlagsChanged` (`Option`).
+  - `Ctrl+Shift+I` toggles `_interactive_locked`, updating the bottom hint bar (**Gray** pass-through, **Green** hold-ALT, **Blue** locked).
+- **Hotkeys**: Global Win32 `WM_HOTKEY` thread (or `QShortcut` on non-Windows) for `Ctrl+H` (hide/show), `Ctrl+Shift+I` (interactive lock), `Ctrl+Shift+S` (region snip), `Ctrl+Space` with `Alt+M` fallback (push-to-talk toggle), and `Ctrl+Shift+X` (`_panic_clear()`).
+- **Geometry & Opacity**: `Ctrl+Wheel` adjusts opacity (`0.30`–`1.0`), bottom-right `QSizeGrip` resizes (`500 ms` debounced saves), and `Ctrl+Drag` repositions.
 
 ---
 
-## AI Modules
+## Audio & AI Modules
 
-### `stealthapp/ai/ocr_worker.py`
-**Background worker for performing OCR on captured screens**
-- **`OCRWorker` class**: Subclasses `QThread` and accepts a `QPixmap`.
-- Uses `pytesseract` and `PIL.Image` asynchronously to extract structured text. Emits `text_extracted` upon successful parsing to avoid locking the UI thread.
+### `src/stealthapp/audio/recorder.py`
+- `AudioRecorder(QObject)` supports `audio_source_mode` (`"mic"`, `"system"`, `"both"`):
+  - `"mic"` captures via `sounddevice.InputStream`.
+  - `"system"` captures Windows WASAPI loopback via `PyAudioWPatch`.
+  - `"both"` captures both streams, resamples each to `audio_sample_rate` (`16000 Hz`, using `scipy.signal.resample` with `np.interp` fallback), and mixes via `mix_audio_streams()`.
+- `_VadChunker` provides RMS voice activity detection with 3-frame pre-roll (`audio_vad_threshold`, `audio_silence_seconds`, `audio_chunk_seconds`) in continuous mode, or buffers until `stop()` in push-to-talk mode.
 
-### `stealthapp/ai/transcript.py`
-**Transcription worker that isolates audio processing**
-- Instantiates a background subprocess (`_transcription_process.py`) to keep the main Qt event loop free of `faster-whisper` ML model loads.
-- Emits `text_ready` when transcription finishes successfully.
+### `src/stealthapp/ai/base.py` & `src/stealthapp/ai/factory.py`
+- `base.py` defines `AIEngine`, `Transcriber`, and `OCRScanner` Qt interfaces plus `estimate_message_chars()` and `trim_messages_to_budget()` (keeping the system prompt at index `0` while dropping oldest turns beyond `max_context_chars`).
+- `factory.py` provides `AIEngineFactory` (`ollama` / `openai_compat`, `whisper`, `tesseract`, with safe fallbacks on unknown keys).
 
-### `stealthapp/ai/ollama_client.py`
-**HTTP streaming client for local Ollama APIs**
-- **`OllamaClient` class**: Maintains rolling conversation history and token-by-token streaming API calls to `localhost:11434`.
+### `src/stealthapp/ai/ollama_client.py` & `src/stealthapp/ai/openai_compat_client.py`
+- `OllamaClient(AIEngine)` streams NDJSON from `{ollama_base_url}/api/chat` via `httpx`, supporting `images` (base64 PNGs), `cancel()`, `ollama_temperature`, and `/api/tags` pings.
+- `OpenAICompatClient(AIEngine)` streams SSE via `parse_sse_line()` from `{openai_base_url}/v1/chat/completions` with optional `Authorization: Bearer` header, multimodal `image_url` payloads, `cancel()`, and `/v1/models` pings.
+
+### `src/stealthapp/ai/ocr_worker.py`
+- `OCRWorker(OCRScanner)` serializes `QPixmap` to PNG bytes on the calling thread and runs `pytesseract.image_to_string()` inside a daemon `threading.Thread`.
+- `_is_blank_image()` rejects uniform bright/dark captures (`std_dev < 15` and `mean > 240 or mean < 15`).
+
+### `src/stealthapp/ai/transcript.py` & `src/stealthapp/ai/_transcription_process.py`
+- `TranscriptionWorker(Transcriber)` isolates `faster-whisper` in a child process speaking JSON lines over stdin/stdout (`load`, `transcribe`, `quit`), validating PCM chunks (`_validate_audio`), tracking round-trip latency, and optionally appending timestamped lines to `transcripts.txt` when `debug=True`.
+- `_transcription_process.py` loads `WhisperModel` with `whisper_device` and `whisper_compute_type` and falls back to `device="cpu", compute_type="int8"` on load or lazy first-inference errors.
 
 ---
 
 ## Widget Modules
 
-### `stealthapp/widgets/vision_widget.py`
-**Screen and Target Window Capture**
-- UI with specific app targeting buttons: **"Capture Chrome"**, **"Capture Teams"**, and **"Capture Screen"**.
-- Employs `ctypes.windll.user32.EnumWindows` to iterate visible user windows looking for Chrome or Teams window handles (`HWND`).
-- Fires screenshot capture via PyQt `QApplication.primaryScreen().grabWindow(hwnd)`.
-- Passes the result to the `OCRWorker` and delegates extracted text out via `text_extracted`.
-
-### `stealthapp/widgets/audio_widget.py`
-**Microphone transcription**
-- Simple VU meter alongside "Start Mic" and "Stop Mic" buttons.
-- Records local audio in chunks and feeds the `TranscriptionWorker`.
-
-### `stealthapp/widgets/ollama_widget.py`
-**Unified AI Chat interface**
-- Displays streaming token messages similar to a conventional LLM chat interface.
-- Includes `receive_ocr` and `receive_transcription` slots directly connected to the overlay UI elements above it.
-- Automatically constructs advanced analytical prompts (specifically, a customized interview solver) when raw text is pushed in from the `VisionWidget`.
+- **`widgets/header_bar.py` (`HeaderBar`)**: Title bar emitting `minimize_clicked` (`─`) and `close_clicked` (`✕`).
+- **`widgets/audio_widget.py` (`AudioWidget`, `_VUMeter`)**: Source selector (`Mic`/`System`/`Both`), `VAD` toggle, mic & WASAPI loopback dropdowns, deferred model loading on first start, and `text_transcribed(str)`.
+- **`widgets/vision_widget.py` (`VisionWidget`)**: Silent Win32 `_print_window_to_pil()` (`PW_RENDERFULLCONTENT` + `std_dev < 15` guard, `ImageGrab`/`grabWindow` fallback), **Chrome** / **Teams** / **Screen** / **Snip** buttons, **OCR** / **VLM** mode toggle, privacy-guarded `last_capture.png` (`debug=True`), `text_extracted(str)`, `image_captured(bytes)`, and `snip_requested()`.
+- **`widgets/snip_overlay.py` (`SnipOverlay`)**: Fullscreen translucent drag-to-select overlay emitting `region_captured(bytes)` (minimum `5x5` px) or `cancelled()`.
+- **`widgets/ollama_widget.py` (`OllamaWidget`, `_Bubble`, `_ModelFetcher`)**: Preset & async model pickers (`_MODEL_DESCRIPTIONS` exact + base-tag lookup), throttled (`150 ms`) Markdown + Pygments (`monokai`) `QTextBrowser` bubbles with **Copy** and **Copy Code** buttons, `max_chat_messages` UI bubble cap, and `receive_transcription`, `receive_ocr`, and `receive_image` slots.
 
 ---
 
-## Dependencies
+## Packaging, Dependencies & Tests
 
-- **UI Framework**: `PyQt6`
-- **Audio Processing**: `sounddevice`, `numpy`, `faster-whisper`
-- **Vision Processing**: `pillow`, `pytesseract` (Requires host Tesseract-OCR binary installation)
-- **Networking**: `httpx` (for Ollama HTTP calls)
-- **Utilities**: `watchdog`, `av`
-
----
-
-## Configuration (`config.json`)
-
-Useful keys available for overrides:
-- **`ollama_base_url`**: Usually `http://localhost:11434`.
-- **`ollama_model`**: The model to use for inferences (e.g., `llama3`).
-- **`audio_device_index`**: ID of the targeted capture microphone.
-
----
-
-## Architecture Notes
-
-### Event Bus Safety
-All widget communication occurs exclusively via typed Qt Signal-Slot connections (`pyqtSignal(str)`). Lengthy background events such as OCR and native `faster-whisper` runs are strictly localized inside custom threading primitives (or OS subprocesses).
-
-### Platform Considerations
-- **Vision Capture capabilities**: Window handle (HWND) target parsing relies fully on Win32 SDK endpoints and operates gracefully under Windows. Cross-platform environments fallback to simple full-desktop grabbing depending on KDE/Wayland configurations.
-- **Native Crash Logs**: Native exceptions are routed securely to local `crash.log`.
+- **Runtime (`pyproject.toml`)**: `PyQt6`, `watchdog`, `sounddevice`, `numpy`, `scipy`, `faster-whisper`, `httpx`, `av`, `typing-extensions`, `pytesseract`, `pillow`, `markdown`, `Pygments`, `PyAudioWPatch` (Windows), `pyobjc-framework-Cocoa` (macOS).
+- **Dev (`[project.optional-dependencies].dev`)**: `ruff`, `pyinstaller`, `pytest`.
+- **Standalone Build (`stealthapp.spec`)**: PyInstaller windowed bundle (`dist/StealthApp/StealthApp.exe`) bundling `faster_whisper`, `ctranslate2`, `config.example.json`, and filtering stale PyQt6 MSVC runtime DLLs.
+- **Tests (`tests/`)**: Automated `pytest` unit suite running with `QT_QPA_PLATFORM=offscreen` across CLI, core utilities, config, factory, AI clients, OCR worker, audio/vision, overlay/preflight, transcription protocol, and widgets.

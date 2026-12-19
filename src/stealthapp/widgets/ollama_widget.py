@@ -417,7 +417,12 @@ class OllamaWidget(QWidget):
         self._msg_lo.setContentsMargins(10,6,10,6); self._msg_lo.setSpacing(6)
         self._msg_lo.addStretch()
 
-        self._placeholder = QLabel("Ask Ollama anything…\nMake sure `ollama serve` is running.")
+        placeholder_text = (
+            "Ask AI anything…\nMake sure your OpenAI-compatible server is running."
+            if engine_type == "openai_compat"
+            else "Ask Ollama anything…\nMake sure `ollama serve` is running."
+        )
+        self._placeholder = QLabel(placeholder_text)
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._placeholder.setWordWrap(True)
         self._placeholder.setStyleSheet("color:rgba(255,255,255,0.18);font-size:10pt;font-family:'Consolas',monospace;padding:12px;background:transparent;")
@@ -467,12 +472,7 @@ class OllamaWidget(QWidget):
         if self._placeholder.isVisible(): self._placeholder.hide()
 
         self._add_bubble(text, is_user=True)
-
-        # Placeholder AI bubble for streaming
-        self._current_text = ""
-        self._current_bubble = _Bubble("…", is_user=False)
-        self._msg_lo.insertWidget(self._msg_lo.count()-1, self._current_bubble)
-        self._scroll_bottom()
+        self._start_response_bubble()
 
         self._client.chat(text)
 
@@ -526,10 +526,7 @@ class OllamaWidget(QWidget):
                 self._placeholder.hide()
 
             self._add_bubble(f"[VLM · {vision_model}] {prompt}", is_user=True)
-            self._current_text = ""
-            self._current_bubble = _Bubble("…", is_user=False)
-            self._msg_lo.insertWidget(self._msg_lo.count() - 1, self._current_bubble)
-            self._scroll_bottom()
+            self._start_response_bubble()
 
             self._client.send_message(prompt, images=[b64_img], model=vision_model)
             logger.info(f"[OllamaWidget] Dispatched VLM request with model={vision_model}")
@@ -579,10 +576,38 @@ class OllamaWidget(QWidget):
         colors = {"ready": "rgba(80,200,120,0.9)", "thinking": "rgba(255,200,50,0.9)", "offline": "rgba(255,80,80,0.7)"}
         self._status_dot.setStyleSheet(f"color:{colors.get(status,'rgba(255,255,255,0.2)')};font-size:10pt;background:transparent;margin-left:6px;")
 
+    def _start_response_bubble(self) -> None:
+        self._current_text = ""
+        self._current_bubble = _Bubble("…", is_user=False)
+        self._msg_lo.insertWidget(self._msg_lo.count() - 1, self._current_bubble)
+        self._trim_chat_bubbles()
+        self._scroll_bottom()
+
     def _add_bubble(self, text: str, is_user: bool):
         b = _Bubble(text, is_user)
         self._msg_lo.insertWidget(self._msg_lo.count()-1, b)
+        self._trim_chat_bubbles()
         self._scroll_bottom()
+
+    def _trim_chat_bubbles(self) -> None:
+        """Enforce max_chat_messages cap by removing oldest non-active bubbles."""
+        raw_cap = self.config.get("max_chat_messages", 60)
+        if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap <= 0:
+            return
+        bubbles = [
+            w
+            for i in range(self._msg_lo.count())
+            if (w := self._msg_lo.itemAt(i).widget()) is not None and isinstance(w, _Bubble)
+        ]
+        excess = len(bubbles) - raw_cap
+        for w in bubbles:
+            if excess <= 0:
+                break
+            if w is self._current_bubble:
+                continue
+            self._msg_lo.removeWidget(w)
+            w.deleteLater()
+            excess -= 1
 
     def cancel_active_stream(self) -> None:
         """Cancel any in-flight AI HTTP stream and reset UI input state."""
@@ -645,7 +670,7 @@ class OllamaWidget(QWidget):
         logger.info(f"[OllamaWidget] Model changed to {model_name}")
         self._client.set_model(model_name)
         self.config.set(self._model_config_key(), model_name)
-        desc = self._MODEL_DESCRIPTIONS.get(model_name, "")
+        desc = self._describe_model(model_name)
         self._model_desc_lbl.setText(desc)
         self._model_combo.setToolTip(desc or model_name)
         self._clear()
@@ -679,23 +704,36 @@ class OllamaWidget(QWidget):
                 self._model_combo.setCurrentIndex(0)
             selected = self._model_combo.currentText()
             self._client.set_model(selected)
-            desc = self._MODEL_DESCRIPTIONS.get(selected, "")
+            desc = self._describe_model(selected)
             self._model_desc_lbl.setText(desc)
             self._model_combo.setToolTip(desc or selected)
         else:
             fallback = self.config.get(model_key, default_model)
             self._model_combo.addItem(fallback)
             self._model_combo.setCurrentText(fallback)
-            desc = self._MODEL_DESCRIPTIONS.get(fallback, "")
+            desc = self._describe_model(fallback)
             self._model_desc_lbl.setText(desc)
             self._model_combo.setToolTip(desc or fallback)
         self._model_combo.blockSignals(False)
+
+    @classmethod
+    def _describe_model(cls, model_name: str) -> str:
+        """Look up a short model description by exact name or base tag."""
+        if not model_name:
+            return ""
+        if model_name in cls._MODEL_DESCRIPTIONS:
+            return cls._MODEL_DESCRIPTIONS[model_name]
+        base = model_name.split(":", 1)[0]
+        return cls._MODEL_DESCRIPTIONS.get(base, "")
 
     # Mapping of known model names to short descriptions
     _MODEL_DESCRIPTIONS = {
         "llama3": "General‑purpose chat model",
         "llama3:8b": "General‑purpose (8 B params)",
         "llama3:70b": "High‑capability large model",
+        "llama3.1": "Meta Llama 3.1 chat model",
+        "llama3.2": "Fast Llama 3.2 chat model",
+        "llama3.2-vision": "Multimodal vision + chat",
         "codellama": "Optimized for coding tasks",
         "codellama:7b": "Lightweight coding model",
         "codellama:34b": "High‑accuracy coding model",
@@ -708,7 +746,11 @@ class OllamaWidget(QWidget):
         "phi3": "Microsoft Phi‑3, small but capable",
         "phi3:mini": "Ultra‑fast Phi‑3 mini",
         "qwen": "Alibaba Qwen, multilingual",
+        "qwen2.5": "Qwen 2.5 general chat",
+        "qwen2.5-coder": "Qwen 2.5 coding model",
         "deepseek-coder": "Optimized for code generation",
         "neural-chat": "Intel neural chat model",
         "orca-mini": "Fast, lightweight Q&A model",
+        "gpt-4o": "OpenAI flagship multimodal",
+        "gpt-4o-mini": "Fast, low‑cost OpenAI model",
     }

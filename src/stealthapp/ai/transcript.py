@@ -153,6 +153,7 @@ class TranscriptionWorker(Transcriber):
                         rc = self._proc.poll()
                         if rc is not None:
                             logger.error(f"subprocess exited with code {rc}")
+                            self._proc = None
                             self._ready = False
                             self._loading = False
                             try:
@@ -192,7 +193,7 @@ class TranscriptionWorker(Transcriber):
             return False
         try:
             b64 = base64.b64encode(pcm_bytes).decode()
-            obj = {"cmd": "transcribe", "pcm": b64, "rate": rate, "model": "medium"}
+            obj = {"cmd": "transcribe", "pcm": b64, "rate": rate}
             self._proc.stdin.write(json.dumps(obj) + "\n")
             self._proc.stdin.flush()
             self._send_times.put(time.time())
@@ -211,7 +212,7 @@ class TranscriptionWorker(Transcriber):
         if not pcm_bytes:
             logger.warning("empty pcm_bytes")
             return False
-        if not isinstance(rate, int) or rate <= 0:
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
             logger.warning(f"invalid sample rate: {rate}")
             return False
         return True

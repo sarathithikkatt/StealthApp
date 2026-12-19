@@ -109,7 +109,7 @@ flowchart LR
 | **Vision Capture** | Silent `PrintWindow` (Chrome/Teams), Full Screen, `SnipOverlay` | Full Screen & `SnipOverlay` (`grabWindow`) | Full Screen & `SnipOverlay` (`grabWindow`) |
 | **Audio + Whisper** | Mic (`sounddevice`) + WASAPI Loopback (`PyAudioWPatch`) | Mic (`sounddevice`) + Whisper | Mic (`sounddevice`) + Whisper |
 | **LLM Backends** | Ollama & OpenAI-compatible | Ollama & OpenAI-compatible | Ollama & OpenAI-compatible |
-| **CLI (`start`/`stop`/`status`)** | Supported (`pythonw.exe` + PID) | Direct launch (`python -m stealthapp.app`) | Direct launch (`python -m stealthapp.app`) |
+| **CLI (`start`/`stop`/`status`)** | Supported (`pythonw.exe` + PID) | Supported (detached process + PID) | Supported (detached process + PID) |
 
 ---
 
@@ -183,10 +183,10 @@ cp config.example.json config.json
 
 First activate the virtual environment (`.venv\Scripts\Activate.ps1` on Windows, `source .venv/bin/activate` on macOS/Linux).
 
-### CLI Management (Windows)
+### CLI Management
 
-```powershell
-# Start detached in the background (uses pythonw.exe — no console window)
+```bash
+# Start detached in the background (uses pythonw.exe on Windows, detached session on macOS/Linux)
 stealthapp start
 # or: python -m stealthapp start
 
@@ -235,7 +235,7 @@ On setup, `config.example.json` is copied to `config.json` (git-ignored). Missin
 | `overlay_x`, `overlay_y` | `20`, `20` | Overlay top-left coordinates (saved on `Ctrl+Drag`) |
 | `overlay_width`, `overlay_height` | `440`, `750` | Overlay dimensions in pixels (saved on resize grip drag) |
 | `opacity` | `0.93` | Window opacity (`0.30` – `1.0`, updated via `Ctrl+Wheel`) |
-| `max_chat_messages` | `60` | Configured chat message cap |
+| `max_chat_messages` | `60` | Maximum chat bubbles kept in the UI (oldest bubbles trimmed when exceeded) |
 | `ai_engine` | `"ollama"` | AI backend (`"ollama"` or `"openai_compat"`) |
 | `transcriber_engine` | `"whisper"` | Speech-to-text backend identifier |
 | `ocr_engine` | `"tesseract"` | OCR backend identifier |
@@ -284,13 +284,16 @@ StealthApp/
 ├── DOCUMENTATION.md                     # Technical module notes
 ├── tests/                               # Automated pytest unit test suite
 │   ├── conftest.py                      # Shared offscreen QApplication fixture
-│   ├── test_ai_clients.py               # Context budget trimming & OpenAI SSE parsing
-│   ├── test_audio_and_vision.py         # Stream mixing, VAD chunking, privacy guard, frozen worker cmd
-│   ├── test_config.py                   # Default merging, auto-generation, persistence
+│   ├── test_ai_clients.py               # Context budget trimming, AI clients & OpenAI SSE parsing
+│   ├── test_audio_and_vision.py         # Stream mixing, VAD, AudioRecorder, PrintWindow, privacy & VLM
+│   ├── test_cli.py                      # Cross-platform CLI (start/stop/status) & PID handling
+│   ├── test_config.py                   # Default merging, auto-generation, non-dict & UTF-8 persistence
+│   ├── test_core_utils.py               # Logger setup & OS capture exclusion (Win/macOS/Linux)
 │   ├── test_factory.py                  # AIEngineFactory instantiation & fallback handling
 │   ├── test_ocr_worker.py               # Blank-frame rejection (std_dev < 15) & OCR signals
 │   ├── test_overlay_and_preflight.py    # Interactive lock, opacity, panic clear, preflight checks
-│   └── test_transcription_protocol.py   # Subprocess JSON-lines protocol & GPU-to-CPU fallback
+│   ├── test_transcription_protocol.py   # Subprocess JSON-lines protocol, validation & GPU fallback
+│   └── test_widgets_ui.py               # HeaderBar, SnipOverlay, AudioWidget & OllamaWidget UI tests
 └── src/stealthapp/
     ├── __main__.py                      # CLI (`start`, `stop`, `status`, `--foreground`)
     ├── app.py                           # Entrypoint, --transcription-worker hook, async preflight, crash hooks

@@ -53,15 +53,13 @@ DEFAULTS: dict[str, Any] = {
     "audio_source_mode": "mic",
     "audio_device_index": None,
     "audio_loopback_device_index": None,
-    "audio_device_name": "Default",
     "audio_sample_rate": 16000,
     "audio_chunk_seconds": 5,
     "audio_continuous_mode": True,
     "audio_vad_threshold": 0.015,
     "audio_silence_seconds": 1.0,
     "audio_auto_resample": True,
-    "audio_input_channels": 1,
-    "audio_buffer_size": 1024,
+    "whisper_model": "base",
     "whisper_device": "auto",
     "whisper_compute_type": "auto",
     "ollama_enabled": True,
@@ -92,7 +90,11 @@ class Config:
         if os.path.exists(self._path):
             try:
                 with open(self._path, encoding="utf-8") as f:
-                    self._data.update(json.load(f))
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    self._data.update(loaded)
+                else:
+                    logger.warning(f"Ignoring non-object JSON in {self._path}; using defaults")
             except json.JSONDecodeError as e:
                 logger.error(f"JSON error in {self._path}: {e}")
         else:

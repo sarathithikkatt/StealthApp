@@ -12,6 +12,7 @@
 
   "vision_mode": "ocr",
   "ollama_vision_model": "llama3.2-vision",
+  "ollama_vlm_prompt": "Analyze this screenshot and answer any question or explain what is shown clearly and concisely.",
 
   "audio_enabled": false,
   "audio_source_mode": "mic",
